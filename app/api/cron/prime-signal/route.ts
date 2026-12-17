@@ -64,7 +64,7 @@ export async function GET(req: Request) {
     const push = await pushWebToAll({
       title: "👑 SIGNALX 大本命シグナル",
       body: `${stock.code} ${stock.name ?? ""}｜AI ${score}${price > 0 ? `｜現在 ${Math.round(price).toLocaleString()}円` : ""}`,
-      url: `/analysis/${stock.code}`,
+      url: `/analysis/${stock.code}?source=prime&sourceTitle=${encodeURIComponent("SIGNALX 大本命シグナル")}&sourceDetail=${encodeURIComponent(`${stock.code} ${stock.name ?? ""}｜AI ${score}${price > 0 ? `｜現在 ${Math.round(price).toLocaleString()}円` : ""}`)}`,
       tag: `signalx-prime-${stock.code}`,
     }, "prime");
 

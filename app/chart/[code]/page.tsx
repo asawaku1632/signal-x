@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import PaperPurchaseLink from "@/app/components/PaperPurchaseLink";
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 
@@ -740,13 +741,13 @@ export default function ChartPage() {
                 </p>
               </div>
             </div>
-            <Link
-              href={`/simulation?code=${encodeURIComponent(resolvedStock.code)}`}
+            <PaperPurchaseLink
+              code={resolvedStock.code} fallback="technical"
               className="mt-3 flex min-h-12 items-center justify-center rounded-xl bg-blue-600 px-4 text-base font-black text-white shadow-sm transition hover:bg-blue-700 active:scale-[0.99]"
               aria-label={`${resolvedStock.code} ${resolvedStock.name}を疑似購入する`}
             >
               この銘柄を疑似購入
-            </Link>
+            </PaperPurchaseLink>
           </section>
 
           <div id="ai-future-prediction" className="scroll-mt-16">

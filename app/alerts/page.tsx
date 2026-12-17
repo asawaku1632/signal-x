@@ -1,6 +1,7 @@
 ﻿"use client";
 
 import Link from "next/link";
+import {sourceParams} from "@/app/lib/paperTradeJournal";
 import { useEffect, useMemo, useState } from "react";
 import BottomNav from "@/app/components/BottomNav";
 
@@ -207,7 +208,8 @@ export default function AlertsPage() {
     markAsRead(id);
 
     if (alert.code) {
-      window.location.href = `/analysis/${alert.code}`;
+      const source = alert.type.includes("大本命") ? "prime" : alert.type.includes("買い") ? "buy_signal" : alert.type.includes("爆益") ? "surge" : alert.type.includes("急上昇") ? "rapid_rise" : alert.type.includes("スイング") ? "swing" : null;
+      window.location.href = `/analysis/${encodeURIComponent(alert.code)}` + (source ? "?" + sourceParams(source, alert.rank, alert.title, alert.reason) : "");
     }
   };
 

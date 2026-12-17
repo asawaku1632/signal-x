@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import PaperPurchaseLink from "@/app/components/PaperPurchaseLink";
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import PatternList from "@/app/components/analysis/PatternList";
@@ -1089,13 +1090,13 @@ export default function AnalysisPage() {
               <p className="mt-1 text-xs font-medium leading-5 text-red-600 dark:text-red-300">実際の株式注文・金銭の取引は発生しません。</p>
             </div>
           </div>
-          <Link
-            href={`/simulation?code=${encodeURIComponent(signal.code)}`}
+          <PaperPurchaseLink
+            code={signal.code} fallback="analysis"
             className="mt-3 flex min-h-12 items-center justify-center rounded-xl bg-blue-600 px-4 text-base font-black text-white shadow-sm transition hover:bg-blue-700 active:scale-[0.99]"
             aria-label={`${signal.code} ${signal.name}を疑似購入する`}
           >
             この銘柄を疑似購入
-          </Link>
+          </PaperPurchaseLink>
         </section>
 
         <section className="mt-2 rounded-xl border border-slate-200 bg-white p-3 shadow-sm dark:border-slate-700 dark:bg-slate-900">

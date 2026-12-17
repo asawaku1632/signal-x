@@ -281,7 +281,7 @@ function CompactRankingCard({ stock, rank }: { stock: Stock; rank: number }) {
   const change = stock.changePercent ?? 0;
   const changeTone = !changeKnown ? "text-slate-500" :
     change > 0 ? "text-emerald-700" : change < 0 ? "text-rose-600" : "text-slate-700";
-  const href = "/analysis/" + encodeURIComponent(stock.code);
+  const href = "/analysis/" + encodeURIComponent(stock.code) + "?source=ranking&sourceRank=" + rank;
 
   return (
     <article data-testid="compact-ranking-card"
