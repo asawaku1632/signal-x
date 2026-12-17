@@ -283,7 +283,7 @@ export default function ScanPage() {
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
               {additionalBollingerStocks.map((stock) => (
-                <Link key={stock.code} href={`/analysis/${stock.code}`} className="min-w-0 rounded-[24px] border border-slate-200 bg-white p-3 shadow-sm transition hover:border-slate-300 hover:shadow-md">
+                <Link key={stock.code} href={`/analysis/${stock.code}?source=scan`} className="min-w-0 rounded-[24px] border border-slate-200 bg-white p-3 shadow-sm transition hover:border-slate-300 hover:shadow-md">
                   <div className="mb-2 flex min-w-0 items-baseline justify-between gap-2 px-1">
                     <p className="flex min-w-0 items-center gap-1"><span className="min-w-0 truncate text-sm font-black text-slate-900">{stock.name}</span><AiScoreTierBadge score={stock.score} /></p>
                     <p className="shrink-0 text-xs font-bold text-slate-500">{stock.code}</p>
@@ -314,7 +314,7 @@ export default function ScanPage() {
               </div>
               <div className="divide-y divide-slate-100">
                 {stocks.slice(3, 10).map((stock, index) => (
-                  <Link key={stock.code} href={`/analysis/${stock.code}`} className="group grid min-h-16 grid-cols-[44px_72px_minmax(0,1fr)_68px_82px_22px] items-center gap-2 px-3 py-3 transition hover:bg-blue-50/60 focus-visible:bg-blue-50 sm:grid-cols-[56px_90px_minmax(0,1fr)_90px_110px_24px] sm:px-5">
+                  <Link key={stock.code} href={`/analysis/${stock.code}?source=scan`} className="group grid min-h-16 grid-cols-[44px_72px_minmax(0,1fr)_68px_82px_22px] items-center gap-2 px-3 py-3 transition hover:bg-blue-50/60 focus-visible:bg-blue-50 sm:grid-cols-[56px_90px_minmax(0,1fr)_90px_110px_24px] sm:px-5">
                     <span className="text-sm font-black text-slate-400">{index + 4}</span>
                     <span className="text-xs font-bold text-slate-500 sm:text-sm">{stock.code}</span>
                     <span className="flex min-w-0 items-center gap-1"><span className="min-w-0 truncate text-sm font-black text-slate-900">{stock.name}</span><AiScoreTierBadge score={stock.score} /></span>
@@ -391,7 +391,7 @@ function TopPickCard({ stock, marketClosed }: { stock: Stock; marketClosed: bool
           </div>
         </div>
 
-        <Link href={`/analysis/${stock.code}`} className="mt-7 flex min-h-14 w-full items-center justify-center rounded-2xl bg-slate-950 px-6 text-sm font-black text-white shadow-lg transition hover:-translate-y-0.5 hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600">
+        <Link href={`/analysis/${stock.code}?source=scan`} className="mt-7 flex min-h-14 w-full items-center justify-center rounded-2xl bg-slate-950 px-6 text-sm font-black text-white shadow-lg transition hover:-translate-y-0.5 hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600">
           {stock.name} のAI分析を見る <span className="ml-2 text-lg">→</span>
         </Link>
       </div>
@@ -402,7 +402,7 @@ function TopPickCard({ stock, marketClosed }: { stock: Stock; marketClosed: bool
 function PodiumStockCard({ stock, rank }: { stock: Stock; rank: number }) {
   const isSecond = rank === 2;
   return (
-    <Link href={`/analysis/${stock.code}`} className={`group flex items-center gap-4 rounded-[24px] border p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${isSecond ? "border-slate-300 bg-gradient-to-br from-slate-50 to-white" : "border-orange-200 bg-gradient-to-br from-orange-50 to-white"}`}>
+    <Link href={`/analysis/${stock.code}?source=scan`} className={`group flex items-center gap-4 rounded-[24px] border p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${isSecond ? "border-slate-300 bg-gradient-to-br from-slate-50 to-white" : "border-orange-200 bg-gradient-to-br from-orange-50 to-white"}`}>
       <span className={`grid h-14 w-14 shrink-0 place-items-center rounded-full text-3xl shadow-inner ${isSecond ? "bg-gradient-to-br from-slate-200 to-slate-400" : "bg-gradient-to-br from-orange-200 to-orange-500"}`} aria-label={`${rank}位メダル`}>{isSecond ? "🥈" : "🥉"}</span>
       <div className="min-w-0 flex-1"><p className={`text-xs font-black tracking-[0.14em] ${isSecond ? "text-slate-600" : "text-orange-700"}`}>第{rank}位</p><div className="mt-1 flex min-w-0 items-center gap-1.5"><h3 className="min-w-0 truncate text-xl font-black">{stock.name}</h3><AiScoreTierBadge score={stock.score} /></div><p className="mt-1 text-xs font-bold text-slate-500">{stock.code} ・ {yen(stock.price)}</p></div>
       <div className="text-right"><p className="text-[10px] font-black text-slate-400">AI評価</p><p className="text-3xl font-black text-blue-600">{Math.round(stock.score)}</p></div>

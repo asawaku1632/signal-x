@@ -334,7 +334,7 @@ function CompactStockCard({ stock, rank }: { stock: Stock; rank: number }) {
     <article data-testid={rank === 1 ? "scan-mobile-top-pick" : undefined}
       className={"rounded-2xl border bg-white shadow-sm dark:bg-slate-900 " +
         (rank === 1 ? "border-amber-300 dark:border-amber-700" : "border-slate-200 dark:border-slate-700")}>
-      <Link href={"/analysis/" + stock.code} aria-label={String(rank) + "位 " + stock.code + " " + stock.name + " の個別解析"}
+      <Link href={"/analysis/" + stock.code + "?source=featured&sourceRank=" + rank} aria-label={String(rank) + "位 " + stock.code + " " + stock.name + " の個別解析"}
         className="block rounded-2xl px-3.5 py-3.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500">
         <div className="flex items-center gap-2.5">
           <span className={"grid h-10 w-10 shrink-0 place-items-center rounded-xl text-base font-black " +

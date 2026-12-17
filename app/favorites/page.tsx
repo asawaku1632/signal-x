@@ -283,7 +283,7 @@ export default function FavoritesPage() {
                 : change > 0 ? "text-emerald-700 dark:text-emerald-400"
                 : change < 0 ? "text-rose-600 dark:text-rose-400" : "text-slate-600 dark:text-slate-300";
               const quoteOld = quoteIsFromEarlierDay(stock.latestBarTimestamp);
-              const href = "/analysis/" + encodeURIComponent(stock.code);
+              const href = "/analysis/" + encodeURIComponent(stock.code) + "?source=favorites";
 
               return (
                 <article key={stock.code} data-testid="favorite-compact-stock-card"
