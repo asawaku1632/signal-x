@@ -3,6 +3,10 @@ import { resolveTseTradingDatesAfter } from "../technicalObservation/tseMarketCa
 export const DAILY_CHECK_MIN_SNAPSHOT_ROWS = 750;
 export const DAILY_CHECK_MIN_FUTURE_COVERAGE = 0.8;
 
+// Temporary review threshold for suspect saved quotes. This does not define
+// a market price limit or alter the original snapshots or completed results.
+export const PRICE_REVIEW_AT = 100_000_000;
+
 export type DailyCheckDatePair = {
   targetDate: string;
   priceDate: string;

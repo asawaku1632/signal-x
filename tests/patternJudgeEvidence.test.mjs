@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { runPatternJudge } from "../app/lib/learning/patternJudgeEngine.ts";
@@ -76,6 +78,53 @@ test("preview is read-only and a holiday weekend uses the exact saved session, n
   assert.match(calls[0], /READ ONLY$/);
   assert.ok(!calls.some(sql => /UPDATE|FOR SHARE/.test(sql)));
   assert.equal(db.prepare("SELECT count(*) AS n FROM pattern_learning_logs WHERE judged_at IS NOT NULL").get().n, 0);
+});
+
+test("review prices with matching evidence stay pending in the audit, preview and execute modes", async t => {
+  const { db, pool } = fixture(t);
+  // Keep the source, daily copy, provenance, starting price and label consistent.
+  for (const [code, entry, source] of [["1001", 100000000, 90000000],
+    ["1002", 90000000, 100000000], ["1003", 100000001, 100000001], ["1004", 99999999, 99999999]]) {
+    const change = Math.round(((source - entry) / entry) * 10000) / 100;
+    const result = change >= 2 ? "WIN" : change <= -2 ? "LOSE" : "HOLD";
+    db.prepare("UPDATE daily_stock_results SET price=?, next_price=?, change_percent=?, result=? WHERE id=?")
+      .run(entry, source, change, result, "2026-01-09-" + code);
+    db.prepare("UPDATE daily_stock_results SET price=? WHERE id=?").run(source, "2026-01-13-" + code);
+    db.prepare("UPDATE daily_result_price_provenance SET source_price=?, judged_result=? WHERE code=?")
+      .run(source, result, code);
+    db.prepare("UPDATE pattern_learning_logs SET entry_price=? WHERE code=?").run(entry, code);
+  }
+  db.exec("UPDATE pattern_learning_logs SET result='WIN', judge_status='JUDGED', judged_at='prior' WHERE id=5");
+  const history = () => [
+    db.prepare("SELECT * FROM pattern_learning_logs WHERE id IN (1,2,3,5) ORDER BY id").all(),
+    db.prepare("SELECT * FROM daily_stock_results WHERE code<='1005' ORDER BY id").all(),
+    db.prepare("SELECT * FROM daily_result_price_provenance WHERE code<='1005' ORDER BY code").all(),
+  ];
+  const before = history();
+
+  // Evaluate the generated aggregate query with the fixture's single, ready TSE pair.
+  const sql = execFileSync(process.execPath, ["--no-warnings",
+    fileURLToPath(new URL("../scripts/research/pattern-recovery-audit.mjs", import.meta.url))],
+    { encoding: "utf8" });
+  assert.doesNotMatch(sql, /\b(UPDATE|INSERT|DELETE|ALTER|CREATE|DROP)\b/i);
+  const { rows } = await (await pool.connect()).query(sql
+    .replace(/WITH sessions AS \([\s\S]*?\),\s*coverage AS/,
+      "WITH sessions AS (SELECT '2026-01-09' AS target_day, '2026-01-13' AS source_day), coverage AS")
+    .replace(/pairs.source_day \+ TIME '15:40' >\s*\(CURRENT_TIMESTAMP AT TIME ZONE 'Asia\/Tokyo'\)/, "false"));
+  assert.deepEqual(rows.map(r => [r.queue, r.reason, r.n]),
+    [["PENDING", "PRICE_REVIEW", 3], ["PENDING", "READY_EXACT", 746]]);
+  for (const mode of ["preview", "execute"]) {
+    const report = await runPatternJudge({ mode, limit: 2 }, pool);
+    assert.deepEqual(report.decisions.map(d => d.id), [4, 6]);
+    assert.equal(report.updatedCount, mode === "preview" ? 0 : 2);
+    assert.deepEqual(history(), before);
+  }
+});
+
+test("a reviewed source price cannot bring the pattern date up to 80% coverage", async t => {
+  const { db, pool } = fixture(t);
+  db.exec("UPDATE daily_stock_results SET price=100000000 WHERE date='2026-01-13' AND code>'1599'");
+  assert.equal((await runPatternJudge({ mode: "execute" }, pool)).targetCount, 0);
 });
 
 test("132 errors and inconsistent evidence cannot consume the limit; committed rows are not revisited", async t => {

@@ -121,6 +121,26 @@ async function seed() {
       SELECT i,'2026-12-24',code,'Synthetic','fixture',100,'UNKNOWN','PENDING',
         timestamp '2026-12-24 06:35' - (i=1206)::int * interval '1 minute' FROM fixtures;
 
+    -- Earliest two candidates have coherent but implausible evidence on
+    -- opposite sides of the pair. Neither may consume a slot or be retried.
+    CREATE TEMP TABLE review AS
+      SELECT * FROM (VALUES
+        (1207, 'R1', 100000000, 100, -100.0, 'LOSE'),
+        (1208, 'R2', 100, 100000000, 99999900.0, 'WIN')
+      ) AS r(i, code, start_px, end_px, pct, outcome);
+    INSERT INTO daily_stock_results
+      SELECT '2026-12-24-' || code,'2026-12-24',code,start_px,end_px,pct,outcome,
+        '2026-12-24 06:35','2026-12-25 06:50' FROM review;
+    INSERT INTO daily_stock_results
+      SELECT '2026-12-25-' || code,'2026-12-25',code,end_px,NULL,NULL,'UNKNOWN',
+        '2026-12-25 06:35',NULL FROM review;
+    INSERT INTO daily_result_price_provenance
+      SELECT '2026-12-24-' || code,'2026-12-25-' || code,'2026-12-24',
+        code,'2026-12-25','daily_stock_results',end_px,'2026-12-25 06:35',
+        outcome,'2026-12-25 06:50+00' FROM review;
+    INSERT INTO pattern_learning_logs(id,trade_date,code,name,pattern_key,entry_price,result,judge_status,created_at)
+      SELECT i,'2026-12-24',code,'Synthetic','fixture',start_px,'UNKNOWN','PENDING',
+        '2026-12-24 06:33' FROM review;
     CREATE TABLE scenario(mode text);
     INSERT INTO scenario VALUES ('sixth');
     CREATE TABLE batches(n int, lo bigint, hi bigint, size int, tx bigint);
@@ -212,7 +232,7 @@ try {
   const { daily, retry } = await loadRoutes();
   await seed();
   assert.equal((await invoke(daily, false)).status, 401);
-  const baseline = { judged: 0, clean: 1206, batches: 0, samples: 7, successes: 0, errors: 0 };
+  const baseline = { judged: 0, clean: 1208, batches: 0, samples: 7, successes: 0, errors: 0 };
   assert.deepEqual(await state(), baseline);
 
   const sixth = await invoke(daily);
@@ -232,7 +252,9 @@ try {
     processedCount: 1200, updatedCount: 1200, winCount: 400, loseCount: 400,
     holdCount: 400, unknownCount: 0, errorCount: 0, weightRuleUpsertedCount: 1,
   });
-  const committed = { judged: 1200, clean: 6, batches: 6, samples: 800, successes: 1, errors: 2 };
+  const committed = { judged: 1200, clean: 8, batches: 6, samples: 800, successes: 1, errors: 2 };
+  assert.equal((await one(`SELECT count(*)::int AS n FROM pattern_learning_logs
+    WHERE id IN (1207,1208) AND judge_status='PENDING' AND judged_at IS NULL`)).n, 2);
   assert.deepEqual(await state(), committed);
   assert.deepEqual(await one(`
     SELECT count(DISTINCT tx)::int AS transactions, sum(size)::int AS rows FROM batches`),
@@ -254,7 +276,7 @@ try {
   console.log(JSON.stringify({
     result: "PASS", version, database, synthetic: true, sixthBatchRolledBack: 1200,
     trainingAndReceiptRolledBack: true, concurrentSkip: true, repeatedSkip: true,
-    ...committed, validOverflow: 5, missingEvidence: 1, postCommitStubs: postCommit,
+    ...committed, validOverflow: 5, missingEvidence: 1, priceReview: 2, postCommitStubs: postCommit,
   }));
 } finally {
   mock.timers.reset();

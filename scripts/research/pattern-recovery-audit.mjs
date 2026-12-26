@@ -1,9 +1,9 @@
 // Run with Node 24 to print one read-only PostgreSQL statement. This file
 // accepts no credentials, opens no connection and never emits stock prices.
 import { TSE_MARKET_CALENDAR } from "../../app/lib/technicalObservation/tseMarketCalendar.ts";
-import { DAILY_CHECK_MIN_FUTURE_COVERAGE, DAILY_CHECK_MIN_SNAPSHOT_ROWS }
+import { DAILY_CHECK_MIN_FUTURE_COVERAGE, DAILY_CHECK_MIN_SNAPSHOT_ROWS, PRICE_REVIEW_AT }
   from "../../app/lib/learning/dailyCheckMarketGuard.ts";
-import { PATTERN_PRICE_EVIDENCE_SQL, SINGLE_PATTERN_PER_DAY_SQL }
+import { PATTERN_PRICE_EVIDENCE_SQL, PATTERN_PRICE_REVIEW_SQL, SINGLE_PATTERN_PER_DAY_SQL }
   from "../../app/lib/learning/patternPriceEvidence.ts";
 
 const iso = value => {
@@ -23,7 +23,7 @@ const sessions = `
 console.log(`WITH sessions AS (${sessions}),
 coverage AS (
   SELECT date, COUNT(*) AS saved,
-         COUNT(*) FILTER (WHERE price > 0 AND price < 'Infinity'::float8) AS priced
+         COUNT(*) FILTER (WHERE price > 0 AND price < ${PRICE_REVIEW_AT}) AS priced
   FROM daily_stock_results GROUP BY date
 ),
 audit AS (
@@ -39,6 +39,7 @@ audit AS (
            d.price > 0 AND d.price < 'Infinity'::float8,false) THEN 'ENTRY_MISMATCH'
       WHEN s.id IS NULL OR s.created_at IS NULL OR NOT COALESCE(
            s.price > 0 AND s.price < 'Infinity'::float8,false) THEN 'NO_NEXT_QUOTE'
+      WHEN ${PATTERN_PRICE_REVIEW_SQL} THEN 'PRICE_REVIEW'
       WHEN v.daily_result_id IS NULL THEN 'NO_PROVENANCE'
       WHEN NOT COALESCE(v.code=p.code AND v.source_trade_date=pairs.source_day AND
            v.trade_date=pairs.target_day AND v.source_table='daily_stock_results' AND

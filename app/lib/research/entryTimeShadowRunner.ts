@@ -2,12 +2,15 @@ import "server-only";
 import pool from "@/app/lib/postgres";
 import {isTseTradingDate} from "@/app/lib/technicalObservation/tseMarketCalendar";
 import {ENTRY_TIME_SHADOW_VERSION, jstParts, selectPriorDayCandidates, evaluateEntryTimes} from "./entryTimeShadow.mjs";
+import {evaluateEntry0920Observation,selectEntry0920DayBars} from "./entry0920Observation.mjs";
+import {MORNING_FINAL_POLICY} from "./morningFinalCheck.mjs";
 import {evaluateExitTimeStudy} from "./exitTimingStudy.mjs";
 import {captureHoldingEntryAnchors} from "./nightTimingHolding.mjs";
 
 type SavedSignal = {code:string;name:string;score:number|string;price:number|string};
 type FrozenSignal = {code:string;name:string;score:number;referencePrice:number;rank:number};
-type Candle = {time:number;open:number|null;high:number|null;close:number|null;low:number|null};
+type Candle = {time:number;open:number|null;high:number|null;close:number|null;low:number|null;
+  invalidSourceTypes:boolean};
 const MAX_CODES=5;
 const YAHOO_TIMEOUT_MS=8_000;
 
@@ -41,11 +44,18 @@ async function yahooIntraday(code:string):Promise<Candle[]> {
   if(!Array.isArray(times)||!q||times.length<20) throw Error("INVALID_YAHOO_BARS");
   return times.slice(-500).map((time,index,array)=>{
     const realIndex=times.length-array.length+index;
+    // Keep legacy conversions intact. The 09:20 observation rejects coercions
+    // such as Number(true) and Number([2000]) before classifying a price.
+    const invalidSourceTypes=typeof time!=="number"||
+      [q.open,q.close,q.low,q.high].some(column=>{
+        const value=column?.[realIndex];
+        return !Array.isArray(column)||(value!=null&&typeof value!=="number");
+      });
     const open=Number(q.open?.[realIndex]);
     const close=Number(q.close?.[realIndex]);
     const low=Number(q.low?.[realIndex]);
     const high=Number(q.high?.[realIndex]);
-    return {time:Number(time),open:Number.isFinite(open)&&open>0?open:null,
+    return {time:Number(time),invalidSourceTypes,open:Number.isFinite(open)&&open>0?open:null,
       close:Number.isFinite(close)&&close>0?close:null,
       low:Number.isFinite(low)&&low>0?low:null,
       high:Number.isFinite(high)&&high>0?high:null};
@@ -88,6 +98,35 @@ export async function runEntryTimeShadowDaily(now=new Date()) {
   );
   if(!claim.rows.length) return {success:true,skipped:true,date,reason:"ALREADY_CLAIMED"};
   try {
+    // The legacy top five are re-read after close. Only an independently
+    // frozen match can support the optional 09:20 observation.
+    const freezeQuery={
+      text:"SELECT trade_date::text,prior_date::text,policy_version,to_json(frozen_at) AS frozen_at,cohort, "+
+        "(SELECT json_build_object('budgetYen',budget_yen,'targetProfitYen',target_profit_yen,"+
+        "'lossThresholdYen',loss_threshold_yen) FROM signalx_research_private.entry_observation_policy "+
+        "WHERE singleton AND configured_at < (($1::date + TIME '09:00') AT TIME ZONE 'Asia/Tokyo')) AS policy "+
+        "FROM public.morning_final_check_runs WHERE trade_date=$1::date AND prior_date=$2::date AND policy_version=$3 "+
+        "AND created_at < ((trade_date + TIME '09:00') AT TIME ZONE 'Asia/Tokyo')",
+      values:[date,priorDate,MORNING_FINAL_POLICY],query_timeout:2_000,
+    };
+    let frozenRun:{policy?:unknown}|null=null;
+    try {
+      const {rows}=await pool.query(freezeQuery);
+      if(rows.length===1)frozenRun=rows[0];
+    } catch {
+      console.warn("optional 09:20 night freeze unavailable");
+    }
+    const observation=(candidate:FrozenSignal,candles:Candle[])=>{
+      try {
+        return {entry0920Observation:evaluateEntry0920Observation({
+          tradeDate:date,priorDate,candidate,frozenRun,policy:frozenRun?.policy,
+          bars:selectEntry0920DayBars(date,candles),
+        })};
+      } catch {
+        console.warn("optional 09:20 observation unavailable",candidate.code);
+        return {};
+      }
+    };
     const candleRequests=new Map<string,Promise<Candle[]>>();
     const candlesFor=(code:string)=>{
       const existing=candleRequests.get(code);
@@ -99,7 +138,7 @@ export async function runEntryTimeShadowDaily(now=new Date()) {
     const results=await Promise.all(cohort.slice(0,MAX_CODES).map(async signal=>{
       try {
         const candles=await candlesFor(signal.code);
-        const original=evaluateEntryTimes(date,signal,candles);
+        const original={...evaluateEntryTimes(date,signal,candles),...observation(signal,candles)};
         // Optional entry-price record: reuse the SAME Yahoo response and frozen
         // candidate. Missing 09:15 or a helper failure stays missing; never
         // disrupt the existing 16:45 closing study.
@@ -122,7 +161,7 @@ export async function runEntryTimeShadowDaily(now=new Date()) {
       }catch(e) {
         return {code:signal.code,name:signal.name,rank:signal.rank,
           priorScore:signal.score,priorReferencePrice:signal.referencePrice,
-          date,closePrice:null,complete:false,entries:[],
+          date,closePrice:null,complete:false,entries:[],...observation(signal,[]),
           error:e instanceof Error?e.message:"YAHOO_UNKNOWN"};
       }
     }));

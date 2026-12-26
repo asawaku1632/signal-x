@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 
 import pool from "@/app/lib/postgres";
-import { isSafeDailyCheckPair } from "@/app/lib/learning/dailyCheckMarketGuard";
+import { isSafeDailyCheckPair, PRICE_REVIEW_AT } from "@/app/lib/learning/dailyCheckMarketGuard";
 
 export type DailyCheckStopReason =
   | "completed"
@@ -101,7 +101,7 @@ export function isCronAuthorized(request: Request): boolean {
 // Only constant SQL aliases are accepted here. Apply the same eligibility
 // before picking the day, before LIMIT, and when counting the remaining work.
 function savedPrice(alias: "target" | "future" | "next_prices" | "source" | "daily") {
-  return `${alias}.price > 0 AND ${alias}.price < 'Infinity'::float8
+  return `${alias}.price > 0 AND ${alias}.price < ${PRICE_REVIEW_AT}
     AND ${alias}.created_at IS NOT NULL
     AND ${alias}.code <> '' AND ${alias}.code = trim(${alias}.code)
     AND ${alias}.id = ${alias}.date || '-' || ${alias}.code`;

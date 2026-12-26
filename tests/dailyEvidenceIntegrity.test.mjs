@@ -71,13 +71,14 @@ function fixture(t) {
     }
     return { rowCount: stmt.run(args).changes };
   }
-  let first = true;
+  // Each run reserves its own advisory lock client until its final release.
+  let lockHeld = false;
   io.query = query;
   io.connect = async () => {
-    const lock = first;
-    first = false;
+    const lock = !lockHeld;
+    lockHeld = true;
     return {
-      release() {},
+      release() { if (lock) lockHeld = false; },
       query: (sql, args) => lock && ["BEGIN", "ROLLBACK"].includes(sql)
         ? Promise.resolve({ rows: [] }) : query(sql, args),
     };
@@ -103,6 +104,37 @@ test("invalid source rows stay pending without displacing valid rows; copies pre
   assert.equal(rows[0].source_price, sourcePrice);
   assert.equal(db.prepare("SELECT next_price AS price FROM daily_stock_results WHERE id=?").get(day + "-1004").price, sourcePrice);
   assert.equal(db.prepare("SELECT result FROM daily_stock_results WHERE id=?").get(day + "-1006").result, "HOLD");
+});
+
+test("review prices on either day stay pending without touching prior results or consuming slots", async t => {
+  const db = fixture(t);
+  db.exec(`
+    UPDATE daily_stock_results SET price=100000000 WHERE id='${day}-1000';
+    UPDATE daily_stock_results SET price=100000001 WHERE id='${next}-1001';
+    UPDATE daily_stock_results SET price=99999999 WHERE code='1002';
+    UPDATE daily_stock_results SET price=100000000, result='WIN', checked_at='prior', next_price=110000000
+      WHERE id='${day}-1003';
+  `);
+  const original = () => db.prepare("SELECT * FROM daily_stock_results WHERE code IN ('1000','1001','1003') ORDER BY id").all();
+  const before = original();
+  const first = await runDailyCheck({ targetDate: day, batchSize: 2 });
+  assert.equal(first.updatedCount, 2);
+  assert.equal(first.missingPriceCount, 2);
+  assert.deepEqual(db.prepare("SELECT code FROM daily_result_price_provenance ORDER BY code").all().map(r => r.code),
+    ["1002", "1004"]);
+  await runDailyCheck({ targetDate: day, maxBatches: 5 });
+  const retry = await runDailyCheck({ targetDate: day, maxBatches: 5 });
+  assert.equal(retry.updatedCount, 0);
+  assert.deepEqual(original(), before);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM daily_result_price_provenance WHERE code IN ('1000','1001','1003')").get().n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM experience_learning_logs WHERE result='UNKNOWN'").get().n, 3);
+});
+
+test("review prices do not fill the 80% source coverage requirement", async t => {
+  const db = fixture(t);
+  db.exec(`UPDATE daily_stock_results SET price=100000000 WHERE date='${next}' AND code>='1599'`);
+  assert.equal((await runDailyCheck({ targetDate: day })).updatedCount, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM daily_result_price_provenance").get().n, 0);
 });
 
 test("mismatched daily price rolls back the pending batch before saving experience", async t => {

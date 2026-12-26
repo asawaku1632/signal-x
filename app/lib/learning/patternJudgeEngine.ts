@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { PATTERN_PRICE_EVIDENCE_SQL, SINGLE_PATTERN_PER_DAY_SQL } from "./patternPriceEvidence.ts";
-import { isSafeDailyCheckPair } from "./dailyCheckMarketGuard.ts";
+import { isSafeDailyCheckPair, PRICE_REVIEW_AT } from "./dailyCheckMarketGuard.ts";
 import {
   isTseTargetDateReady,
   isTseTradingDate,
@@ -148,7 +148,7 @@ async function getTargets(
     priced: number;
   }>(`
     SELECT date, COUNT(*)::int AS saved,
-      COUNT(*) FILTER (WHERE price > 0 AND price < 'Infinity'::float8)::int AS priced
+      COUNT(*) FILTER (WHERE price > 0 AND price < ${PRICE_REVIEW_AT})::int AS priced
     FROM daily_stock_results
     WHERE date IS NOT NULL
     GROUP BY date ORDER BY date
