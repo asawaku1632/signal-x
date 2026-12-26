@@ -39,7 +39,7 @@ const mocks = {
   "@/app/lib/learning/learningSaveStatus": "export const isJstBusinessDay = () => true;",
   "@/app/lib/learning/scanEngine": "export const getFallbackTotalStockList = () => 5;",
   "@/app/lib/experienceLearning": 'export const createExperienceKey = () => "fixture";',
-  "@/app/lib/line/sendLine": "export const sendLine = async () => ({ ok: true });",
+  "@/app/lib/learning/learningAlert": "export const notifyLearningFailure = async () => ({ ok: true });",
   "@/app/lib/postgres": "export default { connect: async () => db.snapshotDone ? db.client : db.dailyClient, query: (...args) => db.query(...args) };",
   "@/app/lib/learning/dailySaveLock": "export const tryAcquireDailySaveLock = async () => true, releaseDailySaveLock = async () => db.released = true;",
   "@/app/lib/cronRunLog": "export const saveCronRunLog = async (log, client) => (client === db.client ? db.stagedLogs : db.logs).push(log);",

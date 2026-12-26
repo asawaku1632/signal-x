@@ -77,6 +77,9 @@ function safeNotificationText(value, fallback, maxLength) {
 }
 
 function safeNotificationUrl(value) {
+  // Match the literal server-provided path before URL normalization. Never
+  // allow an admin prefix, query, fragment or relative path variant.
+  if (value === "/admin/learning-status") return value;
   try {
     const url = new URL(typeof value === "string" ? value : "/", self.location.origin);
     if (url.origin !== self.location.origin || (!ALLOWED_NOTIFICATION_PATHS.has(url.pathname) && !ALLOWED_NOTIFICATION_PREFIXES.some((prefix) => url.pathname.startsWith(prefix)))) return "/";

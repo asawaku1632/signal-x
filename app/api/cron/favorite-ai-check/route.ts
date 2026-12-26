@@ -1,8 +1,10 @@
+import { recordDeliverySummary } from "@/app/lib/push/deliverySummary";
 import { alertBarLabel, canRetryActivation } from "@/app/lib/intradayEvidence";
 import { NextResponse } from "next/server";
 import { requireCronAuth } from "@/app/lib/cronAuth";
 import {
   FAVORITE_BUY_SCORE,
+  type FavoriteAiMonitor,
   claimFavoriteActivationNotification,
   claimFavoriteResultNotification,
   getActiveFavoriteAiMonitors,
@@ -54,6 +56,19 @@ function resultAlertUrl(monitor: {
   return `/alerts/result/${encodeURIComponent(monitor.code)}?${params.toString()}`;
 }
 
+async function sendResultLine(
+  monitor: FavoriteAiMonitor, baseUrl: string, resultPrice: number, result: "WIN" | "LOSE",
+) {
+  if (!lineDeliveryEnabled) return { lineSent: false, lineLinked: false };
+  const lineUserId = await getLineUserIdByEmail(monitor.userEmail);
+  if (!lineUserId) return { lineSent: false, lineLinked: false };
+  const line = await pushLineToUser(
+    lineUserId,
+    favoriteResultMessage(monitor, resultPrice, result, baseUrl),
+  ).catch(() => null);
+  return { lineSent: line?.ok === true, lineLinked: true };
+}
+
 export async function GET(req: Request) {
   const unauthorized = requireCronAuth(req);
   if (unauthorized) return unauthorized;
@@ -69,6 +84,7 @@ export async function GET(req: Request) {
     });
   }
 
+  const startedAt = new Date().toISOString();
   const baseUrl = new URL(req.url).origin;
   const [monitors, scanRes] = await Promise.all([
     getActiveFavoriteAiMonitors(),
@@ -76,6 +92,7 @@ export async function GET(req: Request) {
   ]);
 
   if (!scanRes.ok) {
+    await recordDeliverySummary("favorite-ai-check", startedAt, 0, [], 0, true);
     return NextResponse.json({ success: false, error: "scan api failed" }, { status: 500 });
   }
 
@@ -114,15 +131,20 @@ export async function GET(req: Request) {
     if (lineDeliveryEnabled && !monitor.activationNotifiedAt &&
         Number.isFinite(score) && score >= FAVORITE_BUY_SCORE &&
         canRetryActivation(monitor.triggeredAt)) {
-      const lineUserId = await getLineUserIdByEmail(monitor.userEmail);
-      if (lineUserId && alertBarLabel(stock, scanJson) &&
-          canRetryActivation(monitor.triggeredAt) &&
-          await claimFavoriteActivationNotification(monitor.id)) {
-        const line = await pushLineToUser(
-          lineUserId, favoriteBuyMessage(monitor, baseUrl, currentPrice, quoteTime, true),
-        );
-        if (line.ok) await markFavoriteActivationNotified(monitor.id);
-        else await releaseFavoriteActivationNotification(monitor.id);
+      // Optional LINE re-delivery cannot interrupt pending results or price targets.
+      try {
+        const lineUserId = await getLineUserIdByEmail(monitor.userEmail);
+        if (lineUserId && alertBarLabel(stock, scanJson) &&
+            canRetryActivation(monitor.triggeredAt) &&
+            await claimFavoriteActivationNotification(monitor.id)) {
+          const line = await pushLineToUser(
+            lineUserId, favoriteBuyMessage(monitor, baseUrl, currentPrice, quoteTime, true),
+          ).catch(() => null);
+          if (line?.ok) await markFavoriteActivationNotified(monitor.id);
+          else await releaseFavoriteActivationNotification(monitor.id);
+        }
+      } catch {
+        console.error("Favorite LINE activation retry unavailable");
       }
     }
     active.push({ ...monitor, currentPrice, state: "ACTIVE" });
@@ -142,38 +164,26 @@ export async function GET(req: Request) {
     }
 
     const result = monitor.status === "WIN" ? "WIN" : "LOSE";
-    const webPush = await pushWebToUser(monitor.userEmail, {
-      title: result === "WIN" ? "🟢 SIGNALX 利確ライン到達" : "🔴 SIGNALX 損切りライン到達",
-      body: `${monitor.code} ${monitor.name}｜基準 ${Math.round(monitor.entryPrice).toLocaleString()}円 → 現在 ${Math.round(currentPrice).toLocaleString()}円｜${result === "WIN" ? "利確" : "損切"}ライン到達`,
-      url: resultAlertUrl(monitor),
-      tag: `signalx-result-${monitor.id}`,
-    }, result === "WIN" ? "take_profit" : "stop_loss");
+    // A rejection from one provider must not lose the other's successful receipt.
+    const [webPush, line] = await Promise.all([
+      pushWebToUser(monitor.userEmail, {
+        title: result === "WIN" ? "🟢 SIGNALX 利確ライン到達" : "🔴 SIGNALX 損切りライン到達",
+        body: `${monitor.code} ${monitor.name}｜基準 ${Math.round(monitor.entryPrice).toLocaleString()}円 → 判定時 ${Math.round(currentPrice).toLocaleString()}円｜${result === "WIN" ? "利確" : "損切"}ライン到達`,
+        url: resultAlertUrl(monitor),
+        tag: `signalx-result-${monitor.id}`,
+      }, result === "WIN" ? "take_profit" : "stop_loss")
+        .catch(() => ({ ok: false, sent: 0, failed: 0, reason: "PUSH_UNAVAILABLE" })),
+      sendResultLine(monitor, baseUrl, currentPrice, result)
+        .catch(() => ({ lineSent: false, lineLinked: null })),
+    ]);
 
-    const lineUserId = await getLineUserIdByEmail(monitor.userEmail);
-    let line = { ok: false, status: 0, text: "LINE delivery disabled or not linked" };
-    if (lineDeliveryEnabled && lineUserId) {
-      line = await pushLineToUser(
-        lineUserId,
-        favoriteResultMessage(monitor, currentPrice, result, baseUrl),
-      );
-    }
-
-    const pushDelivered = webPush.ok;
-    const lineDelivered = lineDeliveryEnabled && Boolean(lineUserId) && line.ok;
-
-    if (pushDelivered || lineDelivered) {
-      await markFavoriteResultNotified(monitor.id);
-      notifications.push({
-        id: monitor.id, code: monitor.code, state: "NOTIFIED",
-        webPush, lineSent: lineDelivered, lineLinked: Boolean(lineUserId),
-      });
-    } else {
-      await releaseFavoriteResultNotification(monitor.id);
-      notifications.push({
-        id: monitor.id, code: monitor.code, state: "NOTIFICATION_RETRY",
-        webPush, lineSent: false, lineLinked: Boolean(lineUserId),
-      });
-    }
+    const delivered = webPush.ok || line.lineSent;
+    if (delivered) await markFavoriteResultNotified(monitor.id);
+    else await releaseFavoriteResultNotification(monitor.id);
+    notifications.push({
+      id: monitor.id, code: monitor.code, state: delivered ? "NOTIFIED" : "NOTIFICATION_RETRY",
+      webPush, ...line,
+    });
   }
 
   // Isolated optional feature: price target failures never interrupt LINE or existing alerts.
@@ -189,6 +199,9 @@ export async function GET(req: Request) {
     console.error("Price target notification check failed", error);
   }
 
+  await recordDeliverySummary("favorite-ai-check", startedAt, pending.length,
+    notifications.flatMap(n => "webPush" in n ? [n.webPush] : []),
+    notifications.filter(n => "lineSent" in n && n.lineSent).length);
   return NextResponse.json({
     success: true,
     priceTargets,

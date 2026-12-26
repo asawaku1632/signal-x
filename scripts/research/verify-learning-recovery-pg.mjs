@@ -42,7 +42,7 @@ const load = async () => {
   globalThis.__sxRecoveryTest = state;
   const mods = new Map([
     ["@/app/lib/postgres", "export default io.pool"],
-    ["@/app/lib/line/sendLine", "export const sendLine = async () => { io.lines++; return { ok: true, status: 200 }; }"],
+    ["@/app/lib/learning/learningAlert", "export const notifyLearningFailure = async () => { io.lines++; return { notified: true, duplicate: false }; }"],
     ["@/app/lib/admin", "export const getAdminSession = async () => ({isAdmin:false})"],
     ["@/app/lib/learning/scanEngine", "export const getFallbackTotalStockList = () => io.size"],
   ]);

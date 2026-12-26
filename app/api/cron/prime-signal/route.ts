@@ -1,3 +1,4 @@
+import { recordDeliverySummary } from "@/app/lib/push/deliverySummary";
 import { alertBarLabel } from "@/app/lib/intradayEvidence";
 import { NextResponse } from "next/server";
 import { requireCronAuth } from "@/app/lib/cronAuth";
@@ -38,9 +39,11 @@ export async function GET(req: Request) {
     });
   }
 
+  const startedAt = new Date().toISOString();
   const baseUrl = new URL(req.url).origin;
   const scanRes = await fetch(`${baseUrl}/api/scan?limit=1200`, { cache: "no-store" });
   if (!scanRes.ok) {
+    await recordDeliverySummary("prime-signal", startedAt, 0, [], 0, true);
     return NextResponse.json({ success: false, error: "scan api failed" }, { status: 500 });
   }
 
@@ -78,7 +81,7 @@ export async function GET(req: Request) {
       body,
       url: `/analysis/${stock.code}?source=prime&sourceTitle=${encodeURIComponent("SIGNALX 大本命シグナル")}&sourceDetail=${encodeURIComponent(body)}`,
       tag: `signalx-prime-${stock.code}`,
-    }, "prime");
+    }, "prime").catch(() => ({ ok: false, sent: 0, failed: 0, reason: "PUSH_UNAVAILABLE" }));
 
     if (push.ok) {
       await markPrimeSignalNotified(stock.code, score);
@@ -89,6 +92,8 @@ export async function GET(req: Request) {
     }
   }
 
+  await recordDeliverySummary("prime-signal", startedAt, hotStocks.length,
+    notifications.flatMap(n => n.push ? [n.push] : []), 0);
   return NextResponse.json({
     success: true,
     threshold: PRIME_SIGNAL_SCORE,

@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
+import type { LearningAlertStatus } from "@/app/api/admin/learning-status/route";
 
 type SaveLog = {
   status: string;
@@ -35,6 +36,7 @@ type LearningStatus = {
   unknownCount: number;
   latestCron: SaveLog | null;
   lastError: SaveLog | null;
+  latestLearningAlert?: LearningAlertStatus;
   health: "ok" | "error" | "running";
   recovery: { state: keyof typeof recoveryLabels; captured: boolean; attempted: boolean };
   alerts: string[];
@@ -273,6 +275,8 @@ export default function LearningStatusPage() {
               </p>
             </section>
 
+            <LearningAlertCard alert={data.latestLearningAlert} />
+
             <section className="mt-5 grid grid-cols-2 gap-3 md:grid-cols-4">
               <Metric label="最新保存取引日" value={data.latestSavedDate ?? "なし"} danger={!data.savedToday && data.isBusinessDay} />
               <Metric label="最新完全判定日" value={data.latestConfirmedDate ?? "なし"} />
@@ -298,6 +302,55 @@ export default function LearningStatusPage() {
         )}
       </div>
     </main>
+  );
+}
+
+const outcomeLabels = {
+  PUSH_ACCEPTED: "プッシュ通知の送信を受け付けました",
+  LINE_ACCEPTED: "LINEが送信を受け付けました",
+  NO_OWNER: "管理者の通知先を特定できません",
+  DELIVERY_FAILED: "通知を送信できませんでした",
+  UNCONFIRMED: "送信結果を確認できません",
+};
+
+const pushLabels = {
+  ACCEPTED: "受付済み", PARTIAL: "一部のみ受付済み", NO_SUBSCRIPTION: "登録端末なし",
+  FAILED: "送信失敗", SKIPPED: "送信なし",
+};
+
+const lineLabels = {
+  ACCEPTED: "受付済み", MONTHLY_LIMIT: "月間送信上限に到達", NOT_LINKED: "未連携",
+  FAILED: "送信失敗", SKIPPED: "送信なし",
+};
+
+function LearningAlertCard({ alert }: { alert: LearningAlertStatus }) {
+  return (
+    <section className="mt-5 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-700 dark:bg-slate-900">
+      <h2 className="text-lg font-black">学習保存の障害通知</h2>
+      {alert ? (
+        <div className="mt-3 space-y-2 text-sm">
+          <p className="text-slate-600 dark:text-slate-300">直近の通知対象日　{alert.targetDate}</p>
+          <p className="font-bold">{outcomeLabels[alert.outcome]}</p>
+          <dl className="grid gap-2 sm:grid-cols-2">
+            <div className="rounded-xl bg-slate-50 p-3 dark:bg-slate-800">
+              <dt className="text-xs">プッシュ通知</dt>
+              <dd className="mt-1 font-bold">{pushLabels[alert.push]}</dd>
+            </div>
+            <div className="rounded-xl bg-slate-50 p-3 dark:bg-slate-800">
+              <dt className="text-xs">LINE</dt>
+              <dd className="mt-1 font-bold">{lineLabels[alert.line]}</dd>
+            </div>
+          </dl>
+          <p className="text-xs text-slate-600 dark:text-slate-300">
+            受付済みでも、端末での受信は未確認です。
+          </p>
+        </div>
+      ) : (
+        <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
+          {alert === null ? "障害通知の記録はありません" : "通知状況を確認できません"}
+        </p>
+      )}
+    </section>
   );
 }
 

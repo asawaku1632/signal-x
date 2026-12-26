@@ -1,3 +1,4 @@
+import { sendLine } from "@/app/lib/line/sendLine";
 import { saveNotificationLog } from "@/app/lib/notificationLog";
 import { requireCronAuth } from "@/app/lib/cronAuth";
 import { withSingleLineBrand } from "@/app/lib/line/brand";
@@ -148,7 +149,6 @@ export async function GET(request: Request) {
       }
     }
 
-    globalThis.signalxLastAlerts[bestStock.code] = now;
 
     const price = bestStock.price ?? 0;
     const takeProfit = bestStock.takeProfit ?? Math.round(price * 1.025);
@@ -180,25 +180,11 @@ export async function GET(request: Request) {
       `${baseUrl}/analysis/${bestStock.code}`,
     );
 
-    const res = await fetch(
-      "https://api.line.me/v2/bot/message/broadcast",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          messages: [
-            {
-              type: "text",
-              text: message,
-            },
-          ],
-        }),
-      }
-    );
-
+    const res = await sendLine(message);
+    if (!res.ok) {
+      return NextResponse.json({ success: false, status: res.status, notified: 0, response: res.text }, { status: 502 });
+    }
+    globalThis.signalxLastAlerts[bestStock.code] = now;
     await saveNotificationLog({
       code: bestStock.code,
       name: bestStock.name,
@@ -209,7 +195,7 @@ export async function GET(request: Request) {
       stopLoss,
     });
 
-    const text = await res.text();
+    const text = res.text;
 
     return NextResponse.json({
       success: res.ok,

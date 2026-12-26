@@ -1,3 +1,4 @@
+import { sendLine } from "@/app/lib/line/sendLine";
 import { NextResponse } from "next/server";
 import { saveNotificationLog } from "@/app/lib/notificationLog";
 import { requireCronAuth } from "@/app/lib/cronAuth";
@@ -59,28 +60,6 @@ function analysisPointLines(reason?: string) {
     .filter(Boolean);
 
   return points.map((point) => `✅ ${point}`).join("\n");
-}
-
-async function sendLine(message: string) {
-  const token = process.env.LINE_CHANNEL_ACCESS_TOKEN;
-
-  if (!token) {
-    return { ok: false, status: 500, text: "LINE token missing" };
-  }
-
-  const res = await fetch("https://api.line.me/v2/bot/message/broadcast", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({
-      messages: [{ type: "text", text: message }],
-    }),
-  });
-
-  const text = await res.text();
-  return { ok: res.ok, status: res.status, text };
 }
 
 export async function GET(req: Request) {

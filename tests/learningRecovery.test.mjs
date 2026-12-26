@@ -15,7 +15,7 @@ const mocks = {
   "@/app/lib/learning/scanEngine": "export const getFallbackTotalStockList = () => io.size;",
   "@/app/lib/learning/dailySaveLock": "export const tryAcquireDailySaveLock = async () => true, releaseDailySaveLock = async () => {};",
   "@/app/lib/cronRunLog": "export const saveCronRunLog = async log => io.log(log);",
-  "@/app/lib/line/sendLine": "export const sendLine = async () => ({ ok: true });",
+  "@/app/lib/learning/learningAlert": "export const notifyLearningFailure = async () => ({ ok: true });",
 };
 const hooks = registerHooks({
   resolve(id, ctx, next) {

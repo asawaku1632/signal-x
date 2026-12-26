@@ -1,8 +1,10 @@
+import { recordDeliverySummary } from "@/app/lib/push/deliverySummary";
 import { alertBarLabel } from "@/app/lib/intradayEvidence";
 import { NextResponse } from "next/server";
 import { requireCronAuth } from "@/app/lib/cronAuth";
 import {
   FAVORITE_BUY_SCORE,
+  type FavoriteAiMonitor,
   claimFavoriteActivationNotification,
   getAllFavorites,
   getFavoriteAiWatchState,
@@ -31,6 +33,21 @@ type Stock = {
 
 const lineDeliveryEnabled = process.env.FAVORITE_LINE_ALERTS_ENABLED === "true";
 
+// This receipt tracks LINE only. Web Push is attempted once, on monitor creation.
+async function sendActivationLine(monitor: FavoriteAiMonitor, baseUrl: string, price: number, quoteTime: string) {
+  if (!lineDeliveryEnabled) return { lineSent: false, lineLinked: false };
+  const lineUserId = await getLineUserIdByEmail(monitor.userEmail);
+  if (!lineUserId) return { lineSent: false, lineLinked: false };
+  if (!await claimFavoriteActivationNotification(monitor.id)) return { lineSent: false, lineLinked: true };
+  const line = await pushLineToUser(
+    lineUserId,
+    favoriteBuyMessage(monitor, baseUrl, price, quoteTime),
+  ).catch(() => null);
+  if (line?.ok) await markFavoriteActivationNotified(monitor.id);
+  else await releaseFavoriteActivationNotification(monitor.id);
+  return { lineSent: line?.ok === true, lineLinked: true };
+}
+
 export async function GET(req: Request) {
   const unauthorized = requireCronAuth(req);
   if (unauthorized) return unauthorized;
@@ -46,6 +63,7 @@ export async function GET(req: Request) {
     });
   }
 
+  const startedAt = new Date().toISOString();
   const baseUrl = new URL(req.url).origin;
   const [favorites, scanRes] = await Promise.all([
     getAllFavorites(),
@@ -53,6 +71,7 @@ export async function GET(req: Request) {
   ]);
 
   if (!scanRes.ok) {
+    await recordDeliverySummary("favorite-ai-monitor", startedAt, 0, [], 0, true);
     return NextResponse.json({ success: false, error: "scan api failed" }, { status: 500 });
   }
 
@@ -104,35 +123,25 @@ export async function GET(req: Request) {
     });
     if (monitor) {
       await setFavoriteAiWatchState(favorite.userEmail, favorite.code, "DISARMED");
-      let lineSent = false;
-      const lineUserId = await getLineUserIdByEmail(monitor.userEmail);
-      if (lineDeliveryEnabled && lineUserId) {
-        const claimed = await claimFavoriteActivationNotification(monitor.id);
-        if (claimed) {
-          const line = await pushLineToUser(
-            lineUserId,
-            favoriteBuyMessage(monitor, baseUrl, price, quoteTime),
-          );
-          lineSent = line.ok;
-          if (line.ok) {
-            await markFavoriteActivationNotified(monitor.id);
-          } else {
-            await releaseFavoriteActivationNotification(monitor.id);
-          }
-        }
-      }
-      const webPush = score >= PRIME_SIGNAL_SCORE
-        ? { ok: false, sent: 0, failed: 0, reason: "PRIME_SIGNAL_PRIORITY" as const }
-        : await pushWebToUser(monitor.userEmail, {
-            title: "🔵 SIGNALX 買い条件成立",
-            body: `${monitor.code} ${monitor.name}｜${quoteTime}の足（遅延あり）｜AI ${monitor.aiPower}｜基準 ${Math.round(monitor.entryPrice).toLocaleString()}円｜利確 ${Math.round(monitor.takeProfit).toLocaleString()}円｜損切 ${Math.round(monitor.stopLoss).toLocaleString()}円`,
-            url: `/analysis/${monitor.code}`,
-            tag: `signalx-buy-${monitor.id}`,
-          }, "buy");
-      started.push({ ...monitor, lineSent, lineLinked: Boolean(lineUserId), webPush });
+      // Neither provider should block the other when credentials, lookup or delivery fail.
+      const [webPush, line] = await Promise.all([
+        score >= PRIME_SIGNAL_SCORE
+          ? { ok: false, sent: 0, failed: 0, reason: "PRIME_SIGNAL_PRIORITY" as const }
+          : pushWebToUser(monitor.userEmail, {
+              title: "🔵 SIGNALX 買い条件成立",
+              body: `${monitor.code} ${monitor.name}｜${quoteTime}の足（遅延あり）｜AI ${monitor.aiPower}｜基準 ${Math.round(monitor.entryPrice).toLocaleString()}円｜利確 ${Math.round(monitor.takeProfit).toLocaleString()}円｜損切 ${Math.round(monitor.stopLoss).toLocaleString()}円`,
+              url: `/analysis/${monitor.code}`,
+              tag: `signalx-buy-${monitor.id}`,
+            }, "buy").catch(() => ({ ok: false, sent: 0, failed: 0, reason: "PUSH_UNAVAILABLE" })),
+        sendActivationLine(monitor, baseUrl, price, quoteTime)
+          .catch(() => ({ lineSent: false, lineLinked: null })),
+      ]);
+      started.push({ ...monitor, ...line, webPush });
     }
   }
 
+  await recordDeliverySummary("favorite-ai-monitor", startedAt, started.length,
+    started.map(n => n.webPush), started.filter(n => n.lineSent).length);
   return NextResponse.json({
     success: true,
     threshold: FAVORITE_BUY_SCORE,

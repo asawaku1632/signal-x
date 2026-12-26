@@ -1,3 +1,4 @@
+import { sendLine } from "@/app/lib/line/sendLine";
 import { NextResponse } from "next/server";
 import pool from "@/app/lib/postgres";
 import { requireCronAuth } from "@/app/lib/cronAuth";
@@ -116,20 +117,6 @@ function candidateReason(stock: Stock) {
   if (Number(stock.volumeRatio ?? 0) >= 2) parts.push(`出来高${Number(stock.volumeRatio).toFixed(1)}倍`);
   if (Number(stock.changePercent ?? 0) > 0) parts.push(`前日比${signedPercent(stock.changePercent)}`);
   return parts.length ? parts.join("・") : "AI POWER上位";
-}
-
-async function sendLine(message: string) {
-  const token = process.env.LINE_CHANNEL_ACCESS_TOKEN;
-  if (!token) return { ok: false, status: 500, text: "LINE token missing" };
-  const response = await fetch("https://api.line.me/v2/bot/message/broadcast", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ messages: [{ type: "text", text: message }] }),
-  });
-  return { ok: response.ok, status: response.status, text: await response.text() };
 }
 
 async function ensureTable() {

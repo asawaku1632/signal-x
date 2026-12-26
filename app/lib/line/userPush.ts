@@ -1,3 +1,4 @@
+import { deliverLineText } from "@/app/lib/line/messageDelivery";
 import pool from "@/app/lib/postgres";
 
 export async function getLineUserIdByEmail(userEmail: string) {
@@ -11,19 +12,6 @@ export async function getLineUserIdByEmail(userEmail: string) {
 }
 
 export async function pushLineToUser(lineUserId: string, message: string) {
-  const token = process.env.LINE_CHANNEL_ACCESS_TOKEN;
-  if (!token) return { ok: false, status: 500, text: "LINE token missing" };
-
-  const response = await fetch("https://api.line.me/v2/bot/message/push", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({
-      to: lineUserId,
-      messages: [{ type: "text", text: message }],
-    }),
-  });
-  return { ok: response.ok, status: response.status, text: await response.text() };
+  if (!lineUserId?.trim()) return { ok: false, status: 400, text: "Missing recipient" };
+  return deliverLineText(message, lineUserId);
 }

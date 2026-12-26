@@ -1,3 +1,4 @@
+import { sendLine } from "@/app/lib/line/sendLine";
 import { NextResponse } from "next/server";
 import { requireCronAuth } from "@/app/lib/cronAuth";
 import { withSingleLineBrand } from "@/app/lib/line/brand";
@@ -214,30 +215,6 @@ async function saveCandidates(reportDate: string, stocks: Stock[]) {
   }
 }
 
-async function sendLineBroadcast(message: string) {
-  const token = process.env.LINE_CHANNEL_ACCESS_TOKEN;
-  if (!token) return { ok: false, status: 500, text: "LINE token missing" };
-
-  let lastText = "";
-  let lastStatus = 500;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    const response = await fetch("https://api.line.me/v2/bot/message/broadcast", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ messages: [{ type: "text", text: message }] }),
-      signal: AbortSignal.timeout(25_000),
-    });
-    lastStatus = response.status;
-    lastText = await response.text();
-    if (response.ok) return { ok: true, status: response.status, text: lastText };
-    if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
-  }
-  return { ok: false, status: lastStatus, text: lastText };
-}
-
 export async function GET(req: Request) {
   const unauthorized = requireCronAuth(req);
   if (unauthorized) return unauthorized;
@@ -358,7 +335,7 @@ export async function GET(req: Request) {
       `※候補は上昇を保証するものではありません。寄り付き・出来高・支持線/抵抗線を確認して判断してください。`
     );
 
-    const line = await sendLineBroadcast(message);
+    const line = await sendLine(message);
     if (!line.ok) {
       await markFailed(jst.date, `LINE ${line.status}: ${line.text}`);
       return NextResponse.json({

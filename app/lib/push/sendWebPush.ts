@@ -38,6 +38,9 @@ export async function sendWebPush(
   payload: PushPayload,
 ): Promise<WebPushSendResult> {
   const vapidDetails = getVapidDetails();
+  const learningAlert = /^signalx-learning-\d{4}-\d{2}-\d{2}$/.test(payload.tag);
+  const timely = learningAlert || payload.tag === "signalx-push-test" ||
+    /^signalx-(prime|buy|result|price-target)-/.test(payload.tag);
   const pushSubscription = {
     endpoint: subscription.endpoint,
     keys: { p256dh: subscription.p256dh, auth: subscription.auth },
@@ -49,9 +52,9 @@ export async function sendWebPush(
         pushSubscription,
         JSON.stringify(payload),
         {
-          // Diagnostic pushes should not expire while Android defers normal-priority delivery.
-          TTL: payload.tag === "signalx-push-test" ? 300 : 60,
-          urgency: payload.tag === "signalx-push-test" ? "high" : "normal",
+          // Keep market signals short-lived even when Android defers delivery.
+          TTL: learningAlert || payload.tag === "signalx-push-test" ? 300 : 60,
+          urgency: timely ? "high" : "normal",
           timeout: 10_000,
           vapidDetails,
         },

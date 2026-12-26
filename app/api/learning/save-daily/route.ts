@@ -7,7 +7,7 @@ import { saveDailyStocks } from "@/app/lib/dailyLearning";
 import { buildDailySavePriceSourceAudit } from "@/app/lib/learning/dailySavePriceSourceAudit";
 import { getAdminSession } from "@/app/lib/admin";
 import { saveCronRunLog } from "@/app/lib/cronRunLog";
-import { sendLine } from "@/app/lib/line/sendLine";
+import { notifyLearningFailure } from "@/app/lib/learning/learningAlert";
 import { isJstBusinessDay } from "@/app/lib/learning/learningSaveStatus";
 import { getFallbackTotalStockList } from "@/app/lib/learning/scanEngine";
 import { validateDailyScanCoverage } from "@/app/lib/learning/dailyScanGuard";
@@ -194,55 +194,6 @@ function logSaveDaily(
       ...details,
     }),
   );
-}
-
-async function notifySaveFailure(input: {
-  runId: string;
-  targetDate: string;
-  stage: SaveStage;
-  fetchedCount: number;
-  savedCount: number;
-  reason: string;
-}) {
-  const message = [
-    "⚠ AI学習保存失敗",
-    `対象日: ${input.targetDate}`,
-    `停止箇所: ${input.stage}`,
-    `scan取得: ${input.fetchedCount}件`,
-    `日次保存: ${input.savedCount}件`,
-    `理由: ${input.reason}`,
-    `実行ID: ${input.runId}`,
-  ].join("\n");
-
-  try {
-    const line = await sendLine(message);
-    await saveCronRunLog({
-      route: "/api/learning/save-daily",
-      status: line.ok ? "LINE_SUCCESS" : "LINE_FAILED",
-      message: line.ok
-        ? "AI学習保存失敗をLINE通知しました"
-        : "AI学習保存失敗のLINE通知に失敗しました",
-      httpStatus: line.status,
-      details: {
-        runId: input.runId,
-        targetDate: input.targetDate,
-        stage: input.stage,
-        lineError: line.ok ? null : line.text.slice(0, 500),
-      },
-    });
-  } catch (lineError) {
-    await saveCronRunLog({
-      route: "/api/learning/save-daily",
-      status: "LINE_FAILED",
-      message: "AI学習保存失敗のLINE通知で例外が発生しました",
-      details: {
-        runId: input.runId,
-        targetDate: input.targetDate,
-        stage: input.stage,
-        lineError: errorMessage(lineError),
-      },
-    });
-  }
 }
 
 export async function GET(req: Request) {
@@ -794,14 +745,7 @@ export async function GET(req: Request) {
         durationMs: Date.now() - startedAt,
       },
     });
-    await notifySaveFailure({
-      runId,
-      targetDate,
-      stage,
-      fetchedCount,
-      savedCount,
-      reason: message,
-    });
+    await notifyLearningFailure(targetDate, "save");
 
     return NextResponse.json(
       {

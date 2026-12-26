@@ -1,3 +1,5 @@
+import { sendLine } from "@/app/lib/line/sendLine";
+import { requireCronAuth } from "@/app/lib/cronAuth";
 import { NextResponse } from "next/server";
 
 import { getPublicBaseUrl } from "@/app/lib/publicBaseUrl";
@@ -17,7 +19,9 @@ function yen(value?: number) {
   return `${Math.round(value).toLocaleString()}円`;
 }
 
-export async function GET() {
+export async function GET(request: Request) {
+  const unauthorized = requireCronAuth(request);
+  if (unauthorized) return unauthorized;
   try {
     const token = process.env.LINE_CHANNEL_ACCESS_TOKEN;
 
@@ -73,26 +77,8 @@ export async function GET() {
         })
         .join("\n\n━━━━━━━━━━━━━━\n\n");
 
-    const lineRes = await fetch(
-      "https://api.line.me/v2/bot/message/broadcast",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          messages: [
-            {
-              type: "text",
-              text: message,
-            },
-          ],
-        }),
-      }
-    );
-
-    const text = await lineRes.text();
+    const lineRes = await sendLine(message);
+    const text = lineRes.text;
 
     return NextResponse.json({
       success: lineRes.ok,
