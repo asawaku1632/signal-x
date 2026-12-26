@@ -1,10 +1,23 @@
-import pool from "@/app/lib/postgres";
+import type { Pool, PoolClient } from "pg";
+import { PATTERN_PRICE_EVIDENCE_SQL, SINGLE_PATTERN_PER_DAY_SQL } from "./patternPriceEvidence.ts";
+import { isSafeDailyCheckPair } from "./dailyCheckMarketGuard.ts";
+import {
+  isTseTargetDateReady,
+  isTseTradingDate,
+} from "../technicalObservation/tseMarketCalendar.ts";
 
 export type PatternJudgeMode = "preview" | "execute";
 export type PatternJudgeResult = "WIN" | "LOSE" | "HOLD" | "UNKNOWN";
 export type PatternJudgeStatus = "PENDING" | "JUDGED" | "ERROR";
 
-const JUDGE_VERSION = "V21.5_PATTERN_JUDGE_SKIP_JUDGED_0706";
+export const PATTERN_JUDGE_BATCH_SIZE = 200;
+export const DAILY_PATTERN_CAPACITY = 6 * PATTERN_JUDGE_BATCH_SIZE;
+export type DailyLearningTransaction = {
+  client: PoolClient;
+  useDailyCapacity: boolean;
+};
+
+const JUDGE_VERSION = "PATTERN_NEXT_SESSION_SAVED_V2";
 
 export type PatternJudgeTarget = {
   id: number;
@@ -14,6 +27,11 @@ export type PatternJudgeTarget = {
   currentResult?: string;
   aiPower?: number;
   entryPrice: number;
+  tradeDate: string;
+  sourceTradeDate: string;
+  sourceRowId: string;
+  sourcePrice: number;
+  replayedDecimal: boolean;
   createdAt?: string;
   judgeStatus?: string;
 };
@@ -25,6 +43,9 @@ export type PatternJudgeDecision = {
   patternKey: string;
   entryPrice: number;
   judgedPrice?: number;
+  tradeDate: string;
+  sourceTradeDate: string;
+  sourceRowId: string;
   currentResult?: string;
   suggestedResult: PatternJudgeResult;
   judgeStatus: PatternJudgeStatus;
@@ -60,47 +81,8 @@ function normalizeMode(value: string | null): PatternJudgeMode {
 function safeLimit(value: number) {
   if (!Number.isFinite(value)) return 20;
   if (value < 1) return 20;
-  if (value > 200) return 200;
+  if (value > PATTERN_JUDGE_BATCH_SIZE) return PATTERN_JUDGE_BATCH_SIZE;
   return Math.floor(value);
-}
-
-function toDateString(value: unknown): string | undefined {
-  if (!value) return undefined;
-  if (value instanceof Date) return value.toISOString();
-  return String(value);
-}
-
-async function fetchYahooPrice(code: string): Promise<number | null> {
-  const symbol = `${code}.T`;
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-    symbol
-  )}?range=5d&interval=1d`;
-
-  try {
-    const response = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 SIGNALX/1.0",
-      },
-      cache: "no-store",
-    });
-
-    if (!response.ok) return null;
-
-    const json = await response.json();
-    const result = json?.chart?.result?.[0];
-    const quote = result?.indicators?.quote?.[0];
-    const closes = quote?.close;
-
-    if (!Array.isArray(closes)) return null;
-
-    const latestClose = [...closes]
-      .reverse()
-      .find((value) => typeof value === "number" && Number.isFinite(value));
-
-    return typeof latestClose === "number" ? latestClose : null;
-  } catch {
-    return null;
-  }
 }
 
 function judgePatternResult(entryPrice: number, judgedPrice: number | null): {
@@ -150,113 +132,168 @@ function judgePatternResult(entryPrice: number, judgedPrice: number | null): {
   };
 }
 
-async function getTargets(limit: number): Promise<PatternJudgeTarget[]> {
-  const { rows } = await pool.query(
+// Apply the limit only after verifying the evidence. A missing observation,
+// an old ERROR or a holiday must not crowd out later, verifiable outcomes.
+async function getTargets(
+  client: PoolClient,
+  limit: number,
+  execute: boolean,
+  now: Date,
+): Promise<PatternJudgeTarget[]> {
+  // A displayed float rounded to 15 significant digits can cross a threshold.
+  await client.query("SET LOCAL extra_float_digits = 3");
+  const { rows: dates } = await client.query<{
+    date: string;
+    saved: number;
+    priced: number;
+  }>(`
+    SELECT date, COUNT(*)::int AS saved,
+      COUNT(*) FILTER (WHERE price > 0 AND price < 'Infinity'::float8)::int AS priced
+    FROM daily_stock_results
+    WHERE date IS NOT NULL
+    GROUP BY date ORDER BY date
+  `);
+  const sessions = dates.filter(({ date }) => {
+    try {
+      return /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+        new Date(date + "T00:00:00Z").toISOString().slice(0, 10) === date &&
+        isTseTradingDate(date);
+    } catch {
+      return false; // malformed date or outside explicit calendar coverage
+    }
+  });
+  const values: (string | number)[] = [limit];
+  const pairs: string[] = [];
+  for (let i = 1; i < sessions.length; i++) {
+    const target = sessions[i - 1];
+    const source = sessions[i];
+    if (!isSafeDailyCheckPair({
+      targetDate: target.date,
+      priceDate: source.date,
+      targetCount: target.saved,
+      futurePriceCount: source.priced,
+    }) || !isTseTargetDateReady(source.date, now)) continue;
+
+    const end = values.push(target.date, source.date);
+    pairs.push(`($${end - 1}::text, $${end}::text)`);
+  }
+  if (!pairs.length) return [];
+
+  // The daily label has a different WIN threshold. Reuse only its verified
+  // price and provenance, then apply the original pattern thresholds below.
+  const { rows } = await client.query(
     `
-    SELECT
-      id,
-      code,
-      name,
-      pattern_key,
-      result,
-      ai_power,
-      entry_price,
-      created_at,
-      judge_status
-    FROM pattern_learning_logs
-    WHERE
-      code IS NOT NULL
-      AND entry_price IS NOT NULL
-      AND (
-        judge_status IS NULL
-        OR judge_status = 'PENDING'
-        OR judge_status = 'ERROR'
-      )
-    ORDER BY created_at ASC NULLS LAST, id ASC
+    WITH pairs (target_day, source_day) AS (VALUES ${pairs.join(",")})
+    SELECT p.id, p.code, p.name, p.pattern_key, p.result, p.entry_price,
+           pairs.target_day, pairs.source_day, v.source_row_id, v.source_price,
+           (d.next_price <> v.source_price) AS replayed_decimal
+    FROM pairs
+    JOIN public.daily_result_price_provenance v
+      ON v.trade_date = pairs.target_day::date
+     AND v.source_trade_date = pairs.source_day::date
+     AND v.source_table = 'daily_stock_results'
+    JOIN daily_stock_results d
+      ON d.id = v.daily_result_id AND d.code = v.code AND d.date = pairs.target_day
+     AND d.id = d.date || '-' || d.code
+    JOIN daily_stock_results s
+      ON s.id = v.source_row_id AND s.code = v.code AND s.date = pairs.source_day
+     AND s.id = s.date || '-' || s.code
+    JOIN pattern_learning_logs p
+      ON p.trade_date = v.trade_date AND p.code = v.code AND p.entry_price = d.price
+    WHERE (p.judge_status IS NULL OR p.judge_status = 'PENDING')
+      AND (p.result IS NULL OR p.result = 'UNKNOWN')
+      AND p.judged_at IS NULL AND p.judged_price IS NULL
+      AND ${PATTERN_PRICE_EVIDENCE_SQL}
+      AND ${SINGLE_PATTERN_PER_DAY_SQL}
+    ORDER BY p.trade_date, p.created_at ASC NULLS LAST, p.id
     LIMIT $1
+    ${execute ? "FOR UPDATE OF p SKIP LOCKED" : ""}
     `,
-    [limit]
+    values,
   );
 
-  return rows.map((row: any) => ({
+  return rows.map((row) => ({
     id: toNumber(row.id),
     code: String(row.code),
     name: row.name ? String(row.name) : undefined,
     patternKey: String(row.pattern_key),
     currentResult: row.result ? String(row.result) : undefined,
-    aiPower: row.ai_power !== null ? toNumber(row.ai_power) : undefined,
     entryPrice: toNumber(row.entry_price),
-    createdAt: toDateString(row.created_at),
-    judgeStatus: row.judge_status ? String(row.judge_status) : undefined,
+    tradeDate: row.target_day,
+    sourceTradeDate: row.source_day,
+    sourceRowId: row.source_row_id,
+    sourcePrice: toNumber(row.source_price),
+    replayedDecimal: Boolean(row.replayed_decimal),
   }));
 }
 
-async function updatePatternJudgement(decision: PatternJudgeDecision) {
-  await pool.query(
-    `
-    UPDATE pattern_learning_logs
-    SET
-      result = $1,
-      judged_price = $2,
-      judged_at = NOW(),
-      judgement_reason = $3,
-      judge_status = $4,
-      judge_version = $5
-    WHERE id = $6
-    `,
-    [
-      decision.suggestedResult,
-      decision.judgedPrice ?? null,
-      decision.judgementReason,
-      decision.judgeStatus,
-      decision.judgeVersion,
-      decision.id,
-    ]
-  );
+async function saveJudgements(client: PoolClient, decisions: PatternJudgeDecision[]) {
+  if (!decisions.length) return;
+  const values: (string | number)[] = [JUDGE_VERSION];
+  const tuples = decisions.map((decision) => {
+    if (decision.judgeStatus !== "JUDGED" || !decision.judgedPrice ||
+        !Number.isSafeInteger(decision.id) || decision.id < 1) {
+      throw new Error("Invalid pattern judgement, refusing to write batch");
+    }
+    const end = values.push(
+      decision.id, decision.suggestedResult, decision.judgedPrice, decision.judgementReason,
+    );
+    return `($${end - 3}::bigint, $${end - 2}::text, $${end - 1}::float8, $${end}::text)`;
+  });
+  const result = await client.query(`
+    WITH batch (id, outcome, price, reason) AS (VALUES ${tuples.join(",")})
+    UPDATE pattern_learning_logs AS p
+    SET result = batch.outcome, judged_price = batch.price, judged_at = CURRENT_TIMESTAMP,
+        judgement_reason = batch.reason, judge_status = 'JUDGED', judge_version = $1
+    FROM batch
+    WHERE p.id = batch.id
+      AND (p.judge_status IS NULL OR p.judge_status = 'PENDING')
+      AND (p.result IS NULL OR p.result = 'UNKNOWN')
+      AND p.judged_at IS NULL AND p.judged_price IS NULL
+  `, values);
+  if (result.rowCount !== decisions.length) {
+    throw new Error("Pattern judgement batch changed; refusing partial update");
+  }
 }
 
-export async function runPatternJudge(options?: {
-  mode?: string | null;
-  limit?: number;
-}): Promise<PatternJudgeReport> {
-  const mode = normalizeMode(options?.mode ?? "preview");
-  const limit = safeLimit(options?.limit ?? 20);
-
-  const targets = await getTargets(limit);
+async function judgeWithinTransaction(
+  client: PoolClient, mode: PatternJudgeMode, limit: number,
+): Promise<PatternJudgeReport> {
+  const execute = mode === "execute";
   const decisions: PatternJudgeDecision[] = [];
-
+  const targets = await getTargets(client, limit, execute, new Date());
   for (const target of targets) {
-    const judgedPrice = await fetchYahooPrice(target.code);
-    const judgement = judgePatternResult(target.entryPrice, judgedPrice);
-
-    const decision: PatternJudgeDecision = {
+    const judgement = judgePatternResult(target.entryPrice, target.sourcePrice);
+    decisions.push({
       id: target.id,
       code: target.code,
       name: target.name,
       patternKey: target.patternKey,
       entryPrice: target.entryPrice,
-      judgedPrice: judgedPrice ?? undefined,
+      judgedPrice: target.sourcePrice,
+      tradeDate: target.tradeDate,
+      sourceTradeDate: target.sourceTradeDate,
+      sourceRowId: target.sourceRowId,
       currentResult: target.currentResult,
       suggestedResult: judgement.result,
       judgeStatus: judgement.status,
-      judgementReason: judgement.reason,
+      judgementReason: `${target.tradeDate} → ${target.sourceRowId}（翌営業日保存値${target.replayedDecimal ? "・数値変換照合済" : ""}） ${judgement.reason}`,
       judgeVersion: JUDGE_VERSION,
       updated: false,
-    };
-
-    if (mode === "execute") {
-      await updatePatternJudgement(decision);
-      decision.updated = true;
+    });
+  }
+  if (execute) {
+    for (let offset = 0; offset < decisions.length; offset += PATTERN_JUDGE_BATCH_SIZE) {
+      await saveJudgements(client, decisions.slice(offset, offset + PATTERN_JUDGE_BATCH_SIZE));
     }
-
-    decisions.push(decision);
+    for (const decision of decisions) decision.updated = true;
   }
 
   return {
     checkedAt: new Date().toISOString(),
     mode,
     limit,
-    targetCount: targets.length,
+    targetCount: decisions.length,
     processedCount: decisions.length,
     updatedCount: decisions.filter((decision) => decision.updated).length,
     winCount: decisions.filter((decision) => decision.suggestedResult === "WIN").length,
@@ -266,4 +303,40 @@ export async function runPatternJudge(options?: {
     errorCount: decisions.filter((decision) => decision.judgeStatus === "ERROR").length,
     decisions,
   };
+}
+
+// Only the daily cron supplies this transaction. The caller must commit the
+// outcomes, training and success log together before returning any report.
+export function runScheduledPatternJudge(transaction: DailyLearningTransaction, limit: number) {
+  return judgeWithinTransaction(
+    transaction.client,
+    "execute",
+    transaction.useDailyCapacity ? DAILY_PATTERN_CAPACITY : safeLimit(limit),
+  );
+}
+
+export async function runPatternJudge(options?: {
+  mode?: string | null;
+  limit?: number;
+}, database?: Pick<Pool, "connect">): Promise<PatternJudgeReport> {
+  const mode = normalizeMode(options?.mode ?? "preview");
+  const limit = safeLimit(options?.limit ?? 20);
+  const execute = mode === "execute";
+  const pool = database ?? (await import("@/app/lib/postgres")).default;
+  const client = await pool.connect();
+  try {
+    // Check coverage and price lineage in the same snapshot. Only pending
+    // pattern rows require a lock; the provenance table stays read-only.
+    await client.query(execute
+      ? "BEGIN ISOLATION LEVEL REPEATABLE READ"
+      : "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const report = await judgeWithinTransaction(client, mode, limit);
+    await client.query("COMMIT");
+    return report;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }

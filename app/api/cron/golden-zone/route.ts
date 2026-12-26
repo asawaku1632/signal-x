@@ -1,3 +1,4 @@
+import { intradayBarLabel, inOpeningWindow } from "@/app/lib/intradayEvidence";
 import { NextResponse } from "next/server";
 import pool from "@/app/lib/postgres";
 import { requireCronAuth } from "@/app/lib/cronAuth";
@@ -25,6 +26,8 @@ const MAX_SCAN_AGE_MS = 6 * 60 * 1000;
 const MIN_UNIVERSE_COVERAGE = 800;
 
 type ScanStock = {
+  dataSource?: string;
+  latestBarTimestamp?: number;
   code?: unknown;
   name?: unknown;
   price?: unknown;
@@ -90,12 +93,23 @@ export async function GET(request: Request) {
       const price = isValidPrice(stock?.price ?? stock?.currentPrice);
       if (!/^[0-9A-Z]{4}$/.test(code) || !name || price === null || seen.has(code)) return [];
       seen.add(code);
-      return [{ code, name, price, aiPower: score(stock?.aiPower ?? stock?.score) }];
+      return [{ code, name, price, aiPower: score(stock?.aiPower ?? stock?.score), stock }];
     }).slice(0, MAX_SAMPLES);
     if (selected.length < MAX_SAMPLES) {
       return NextResponse.json({ success: true, skipped: "INSUFFICIENT_VALID_STOCKS", eligible: selected.length });
     }
 
+    // Keep the original top 30. Never promote lower ranks to fill missing
+    // prices, or backdate a post-cutoff snapshot into the opening cohort.
+    const observedAt = Date.now();
+    const opening = key === "0915";
+    if (opening && (!inOpeningWindow(market.date, now.getTime()) ||
+        !inOpeningWindow(market.date, observedAt) ||
+        !inOpeningWindow(market.date, sampleTimestamp.getTime()) || snapshotAgeMs < 0)) {
+      return NextResponse.json({ success: true, skipped: "OUTSIDE_OPENING_EVIDENCE_WINDOW", slot: slot.label });
+    }
+    const rejected = opening ? selected.filter(({ stock }) =>
+      !intradayBarLabel(stock, snapshot.updatedAt, observedAt, MAX_SCAN_AGE_MS)).length : 0;
     const outcomeDate = resolveTseTradingDatesAfter(market.date, 1)[0];
     const values: unknown[] = [];
     const tuples = selected.map((row, index) => {
@@ -104,7 +118,9 @@ export async function GET(request: Request) {
         snapshot.updatedAt, outcomeDate);
       return `(${Array.from({length: 8}, (_, i) => `$${base + i + 1}`).join(",")})`;
     });
-    const saved = await pool.query(
+    // Incomplete cohorts remain absent, but record the independent shadow
+    // observations below so missing evidence remains measurable.
+    const saved = rejected ? null : await pool.query(
       `INSERT INTO public.golden_zone_observations
          (trade_date, time_slot, code, name, entry_price, ai_power, sampled_at, outcome_date)
        VALUES ${tuples.join(",")}
@@ -137,7 +153,8 @@ export async function GET(request: Request) {
     const result = {
       success: true, date: market.date, slot: slot.label, sampledAt: snapshot.updatedAt,
       stabilityCapture, broadCapture,
-      outcomeDate, selected: selected.length, added: saved.rowCount ?? 0, source: "cached_scan_top_30",
+      ...(rejected ? { skipped: "UNVERIFIED_OPENING_COHORT", rejected } : {}),
+      outcomeDate, selected: selected.length, added: saved?.rowCount ?? 0, source: "cached_scan_top_30",
     };
     console.info("[golden-zone]", JSON.stringify(result));
     return NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });

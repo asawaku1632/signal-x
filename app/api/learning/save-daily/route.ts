@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 
 import pool from "@/app/lib/postgres";
+import { partitionLearningChanges } from "@/app/lib/learning/learningChangeGuard";
+import { commitSnapshot, recordLearningInput } from "@/app/lib/learning/learningRecovery";
 import { saveDailyStocks } from "@/app/lib/dailyLearning";
 import { buildDailySavePriceSourceAudit } from "@/app/lib/learning/dailySavePriceSourceAudit";
 import { getAdminSession } from "@/app/lib/admin";
@@ -9,11 +11,8 @@ import { sendLine } from "@/app/lib/line/sendLine";
 import { isJstBusinessDay } from "@/app/lib/learning/learningSaveStatus";
 import { getFallbackTotalStockList } from "@/app/lib/learning/scanEngine";
 import { validateDailyScanCoverage } from "@/app/lib/learning/dailyScanGuard";
-import { saveRelatedLearning } from "@/app/lib/relatedLearning";
-import {
-  savePatternForwardObservations,
-  type PatternForwardObservationInput,
-} from "@/app/lib/learning/patternForwardLearning";
+import { restoreLearningDay, withNewLearningDay } from "@/app/lib/relatedLearning";
+import type { PatternForwardObservationInput } from "@/app/lib/learning/patternForwardLearning";
 import {
   releaseDailySaveLock,
   tryAcquireDailySaveLock,
@@ -35,7 +34,6 @@ type PatternLearning = {
   vwapKey?: string;
   macdKey?: string;
   patternKey?: string;
-  patternObservations?: PatternForwardObservationInput[];
 };
 
 type Stock = {
@@ -49,6 +47,7 @@ type Stock = {
   changePercent?: number;
   result?: string;
   patternLearning?: PatternLearning;
+  patternObservations?: PatternForwardObservationInput[];
   patternKey?: string;
 };
 
@@ -264,6 +263,8 @@ export async function GET(req: Request) {
   let analysisDiagnostics: AnalysisDiagnostics | null = null;
   let scanDiagnostics: ScanResponseDiagnostics | null = null;
   let lockAcquired = false;
+  let changeAudit: ReturnType<typeof partitionLearningChanges>["audit"] | null = null;
+  let relatedCommitted = false;
 
   await saveCronRunLog({
     route: "/api/learning/save-daily",
@@ -401,27 +402,53 @@ export async function GET(req: Request) {
           `existing daily snapshot coverage is insufficient: ${existingCount}/${coverage.expectedCount} (minimum ${coverage.minimumCount})`,
         );
       }
-      stage = "completed";
+      // A duplicate request alone cannot certify the earlier related transaction.
+      const prior = await pool.query(
+        `SELECT status, details->>'stage' AS stage,
+                details->>'relatedCommitted' AS committed,
+                details->>'savedCount' AS saved_count
+         FROM cron_run_logs
+         WHERE route = '/api/learning/save-daily' AND details->>'targetDate' = $1
+           AND status IN ('SAVE_SUCCESS', 'COMPLETED', 'ERROR')
+           AND COALESCE(details->>'alreadySaved', 'false') <> 'true'
+         ORDER BY id DESC LIMIT 1`,
+        [targetDate],
+      );
+      const verified = prior.rows[0]?.status === "COMPLETED" &&
+        prior.rows[0].stage === "COMPLETED" &&
+        prior.rows[0].committed === "true" &&
+        Number(prior.rows[0].saved_count) === existingCount;
+      // The retry must use the original committed snapshot, never a new scan.
+      // Browser navigation (even with an admin cookie) cannot trigger replay.
+      const bearer = process.env.CRON_SECRET;
+      if (!verified && bearer && req.headers.get("authorization") === "Bearer " + bearer &&
+          prior.rows[0] && ["SAVE_SUCCESS", "ERROR"].includes(prior.rows[0].status)) {
+        stage = "related-learning-save";
+        savedCount = existingCount;
+        const restored = await restoreLearningDay({ targetDate, runId, existingCount, startedAt });
+        if (restored) {
+          relatedCommitted = true;
+          return NextResponse.json({ success: true, ...restored });
+        }
+      }
+      const reason = "SNAPSHOT_ALREADY_SAVED";
+      const httpStatus = verified ? 200 : 409;
       await saveCronRunLog({
         route: "/api/learning/save-daily",
-        status: "COMPLETED",
+        status: "SKIPPED",
         message: "本日の銘柄スナップショットは保存済みです",
-        httpStatus: 200,
-          details: {
-          runId,
-          targetDate,
-          stage,
-          savedCount: existingCount,
-            alreadySaved: true,
-            scheduledFor,
-            receivedAt,
-            delaySeconds,
-            durationMs: Date.now() - startedAt,
+        httpStatus,
+        details: {
+          runId, targetDate, stage, reason, savedCount: existingCount,
+          alreadySaved: true, priorCompletionVerified: verified,
+          scheduledFor, receivedAt, delaySeconds, durationMs: Date.now() - startedAt,
         },
       });
 
       return NextResponse.json({
-        success: true,
+        success: verified,
+        skipped: true,
+        reason,
         debugVersion: DEBUG_VERSION,
         runId,
         stage,
@@ -433,9 +460,9 @@ export async function GET(req: Request) {
         skippedCount: existingCount,
         existingCount,
         alreadySaved: true,
-        failureReason: null,
+        failureReason: verified ? null : "RELATED_COMPLETION_UNVERIFIED",
         durationMs: Date.now() - startedAt,
-      });
+      }, { status: httpStatus });
     }
 
     const scanUrl = new URL("/api/scan?limit=1000", req.url);
@@ -499,7 +526,7 @@ export async function GET(req: Request) {
       throw new Error(`scan api returned invalid JSON: ${errorMessage(parseError)}`);
     }
 
-    const stocks: Stock[] = Array.isArray(scanJson?.stocks)
+    let stocks: Stock[] = Array.isArray(scanJson?.stocks)
       ? scanJson.stocks
       : [];
     fetchedCount = stocks.length;
@@ -510,7 +537,14 @@ export async function GET(req: Request) {
       scanMeta: scanJson,
       stocks,
     });
-    analysisDiagnostics = scanJson.scanDiagnostics ?? {
+    const diagnostics = scanJson.scanDiagnostics;
+    analysisDiagnostics = diagnostics ? {
+      targetStockCount: diagnostics.targetStockCount,
+      analyzedSuccessCount: diagnostics.analyzedSuccessCount,
+      analyzedFailureCount: diagnostics.analyzedFailureCount,
+      failedStockCodes: diagnostics.failedStockCodes,
+      errorTypes: diagnostics.errorTypes,
+    } : {
       targetStockCount: fetchedCount,
       analyzedSuccessCount: fetchedCount,
       analyzedFailureCount: 0,
@@ -520,6 +554,16 @@ export async function GET(req: Request) {
 
     if (fetchedCount === 0) {
       throw new Error("scan api returned no stocks");
+    }
+
+    // A blocking scan can still return a full, older snapshot after a failed
+    // refresh. Never reserve today's one daily save with that fallback.
+    const snapshotMs = typeof scanJson.updatedAt === "string" ? Date.parse(scanJson.updatedAt) : NaN;
+    const snapshotAgeMs = Date.now() - snapshotMs;
+    if (scanJson.status !== "fresh" || !Number.isFinite(snapshotMs) ||
+        snapshotAgeMs < 0 || snapshotAgeMs >= 60_000 ||
+        getJstDateString(new Date(snapshotMs)) !== targetDate) {
+      throw new Error("scan snapshot is not fresh for the target trading date");
     }
 
     stage = "scan-coverage-check";
@@ -555,40 +599,40 @@ export async function GET(req: Request) {
 
     // 銘柄学習
     stage = "daily-stock-save";
-    const result = await saveDailyStocks(targetDate, stocks);
+    const { saved: result, recovery } = await commitSnapshot(
+      pool,
+      client => saveDailyStocks(targetDate, stocks, client),
+      async (client, daily) => {
+        const receipt = daily.added === fetchedCount && daily.conflictCount === 0
+          ? await recordLearningInput(client, {
+              date: targetDate, runId, sourceAt: priceSourceAudit.scanSnapshotUpdatedAt,
+              savedAt: daily.savedAt, stocks,
+            })
+          : { state: "INCOMPLETE_DAILY_SAVE" };
+        if (receipt.state === "UNAVAILABLE") {
+          await client.query("ROLLBACK TO SAVEPOINT original_proof");
+        }
+        await saveCronRunLog({
+          route: "/api/learning/save-daily", status: "SAVE_SUCCESS",
+          message: "日次銘柄スナップショットを保存しました",
+          details: {
+            ...analysisDiagnostics, recovery: receipt, runId, targetDate, stage: "SNAPSHOT_SAVED",
+            timestamp: new Date().toISOString(), durationMs: Date.now() - dailySaveStartedAt,
+            processedCount: daily.added, fetchedCount, savedCount: daily.added,
+            skippedCount: daily.skipped, conflictCount: daily.conflictCount,
+            priceSourceAudit, scheduledFor, receivedAt, delaySeconds,
+          },
+        }, client);
+        return receipt;
+      },
+    );
     savedCount = result.added;
     conflictCount = result.conflictCount;
     stage = "SNAPSHOT_SAVED";
     logSaveDaily(runId, stage, {
-      targetDate,
-      fetchedCount,
-      savedCount,
-      processedCount: savedCount,
-      skippedCount: result.skipped,
-      conflictCount,
+      targetDate, fetchedCount, savedCount, processedCount: savedCount,
+      skippedCount: result.skipped, conflictCount, recoveryInput: recovery.state,
       durationMs: Date.now() - dailySaveStartedAt,
-    });
-    await saveCronRunLog({
-      route: "/api/learning/save-daily",
-      status: "SAVE_SUCCESS",
-      message: "日次銘柄スナップショットを保存しました",
-      details: {
-        runId,
-        targetDate,
-        stage,
-        timestamp: new Date().toISOString(),
-        durationMs: Date.now() - dailySaveStartedAt,
-        processedCount: savedCount,
-        fetchedCount,
-        savedCount,
-        skippedCount: result.skipped,
-        conflictCount,
-        priceSourceAudit,
-        ...analysisDiagnostics,
-        scheduledFor,
-        receivedAt,
-        delaySeconds,
-      },
     });
 
     stage = "RELATED_LEARNING_STARTED";
@@ -613,92 +657,79 @@ export async function GET(req: Request) {
     });
 
     stage = "related-learning-save";
-    const relatedResult = await saveRelatedLearning(targetDate, stocks);
-    const patternForward = await savePatternForwardObservations(targetDate, stocks).catch((error) => {
-      console.error("Pattern forward observation save failed:", error);
-      return { patternForwardSaved: 0, patternForwardDetectedStocks: 0 };
-    });
-    stage = "RELATED_LEARNING_COMPLETED";
-    logSaveDaily(runId, stage, {
+    // Keep the snapshot intact. Use one cohort across sectors, market,
+    // experience, patterns and forward observations. Never clip a bad rate.
+    const { eligible, audit } = partitionLearningChanges(stocks);
+    changeAudit = audit;
+    stocks = eligible;
+    if (stocks.length < coverage.minimumCount) {
+      throw new Error("Insufficient learning coverage after change quarantine");
+    }
+    // Reused IDs or invalid rows mean the new scan and daily snapshot differ.
+    // Never create dependent results from a mixture of two versions.
+    if (savedCount !== fetchedCount || conflictCount !== 0) {
+      throw new Error("Daily snapshot did not accept the entire scan");
+    }
+    const outcome = await withNewLearningDay(
       targetDate,
-      durationMs: Date.now() - relatedLearningStartedAt,
-      processedCount: fetchedCount,
-      patternAdded: relatedResult.patternAdded,
-      experienceAdded: relatedResult.experienceAdded,
-      sectorAdded: relatedResult.sectorAdded,
-      marketAdded: relatedResult.marketAdded,
-      patternForwardSaved: patternForward.patternForwardSaved,
-      patternForwardDetectedStocks: patternForward.patternForwardDetectedStocks,
-    });
-    await saveCronRunLog({
-      route: "/api/learning/save-daily",
-      status: "PROGRESS",
-      message: "Related learning save completed",
-      details: {
-        runId,
-        targetDate,
-        stage,
-        timestamp: new Date().toISOString(),
-        durationMs: Date.now() - relatedLearningStartedAt,
-        processedCount: fetchedCount,
-        patternAdded: relatedResult.patternAdded,
-        experienceAdded: relatedResult.experienceAdded,
-        sectorAdded: relatedResult.sectorAdded,
-        marketAdded: relatedResult.marketAdded,
-        patternForwardSaved: patternForward.patternForwardSaved,
-        patternForwardDetectedStocks: patternForward.patternForwardDetectedStocks,
+      async ({ saveRelatedLearning, savePatternForwardObservations, recordResult }) => {
+        const relatedResult = await saveRelatedLearning(targetDate, stocks);
+        const patternForward = await savePatternForwardObservations(targetDate, stocks);
+        const details = {
+          ...analysisDiagnostics, runId, targetDate, fetchedCount, savedCount, conflictCount,
+          changeAudit, relatedCommitted: true, processedCount: stocks.length,
+          patternAdded: relatedResult.patternAdded,
+          experienceAdded: relatedResult.experienceAdded,
+          sectorAdded: relatedResult.sectorAdded,
+          marketAdded: relatedResult.marketAdded,
+          patternForwardSaved: patternForward.patternForwardSaved,
+          patternForwardDetectedStocks: patternForward.patternForwardDetectedStocks,
+          recoveryInput: recovery.state,
+        };
+        if (audit.quarantined) {
+          const partial = {
+            ...details, stage: "related-learning-save", durationMs: Date.now() - startedAt,
+            failureReason: "PARTIAL_CHANGE_QUARANTINE",
+          };
+          await recordResult({
+            route: "/api/learning/save-daily", status: "ERROR", httpStatus: 409,
+            message: "異常な変化率を除外して関連学習を部分保存しました", details: partial,
+          });
+          return { partial };
+        }
+        stage = "RELATED_LEARNING_COMPLETED";
+        await recordResult({
+          route: "/api/learning/save-daily", status: "PROGRESS",
+          message: "Related learning save completed",
+          details: { ...details, stage, timestamp: new Date().toISOString(),
+            durationMs: Date.now() - relatedLearningStartedAt },
+        });
+        stage = "BEFORE_COMPLETED";
+        await recordResult({
+          route: "/api/learning/save-daily", status: "PROGRESS",
+          message: "Required daily save processing completed",
+          details: { runId, targetDate, stage, timestamp: new Date().toISOString(),
+            durationMs: Date.now() - startedAt, processedCount: fetchedCount, savedCount },
+        });
+        stage = "COMPLETED";
+        await recordResult({
+          route: "/api/learning/save-daily", status: "COMPLETED",
+          message: "AI学習の日次保存が正常完了しました", httpStatus: 200,
+          details: {
+            ...details, stage, timestamp: new Date().toISOString(), skippedCount: result.skipped,
+            priceSourceAudit, scheduledFor, receivedAt, delaySeconds, durationMs: Date.now() - startedAt,
+          },
+        });
+        return { relatedResult, patternForward };
       },
-    });
-
-    stage = "BEFORE_COMPLETED";
-    logSaveDaily(runId, stage, {
-      targetDate,
-      fetchedCount,
-      savedCount,
-      skippedCount: result.skipped,
-      conflictCount,
-      durationMs: Date.now() - startedAt,
-      success: true,
-    });
-    await saveCronRunLog({
-      route: "/api/learning/save-daily",
-      status: "PROGRESS",
-      message: "Required daily save processing completed",
-      details: {
-        runId,
-        targetDate,
-        stage,
-        timestamp: new Date().toISOString(),
-        durationMs: Date.now() - startedAt,
-        processedCount: fetchedCount,
-        savedCount,
-      },
-    });
-
+    );
+    relatedCommitted = true;
+    if (outcome.partial) {
+      return NextResponse.json({ success: false, partial: true, ...outcome.partial }, { status: 409 });
+    }
+    const { relatedResult, patternForward } = outcome;
     stage = "COMPLETED";
-    await saveCronRunLog({
-      route: "/api/learning/save-daily",
-      status: "COMPLETED",
-      message: "AI学習の日次保存が正常完了しました",
-      httpStatus: 200,
-      details: {
-        runId,
-        targetDate,
-        stage,
-        timestamp: new Date().toISOString(),
-        processedCount: fetchedCount,
-        fetchedCount,
-        savedCount,
-        skippedCount: result.skipped,
-        conflictCount,
-        priceSourceAudit,
-        ...analysisDiagnostics,
-        scheduledFor,
-        receivedAt,
-        delaySeconds,
-        durationMs: Date.now() - startedAt,
-      },
-    });
+    logSaveDaily(runId, stage, { targetDate, savedCount, durationMs: Date.now() - startedAt });
 
     return NextResponse.json({
       success: true,
@@ -715,10 +746,13 @@ export async function GET(req: Request) {
       durationMs: Date.now() - startedAt,
 
       ...result,
+      recoveryInput: recovery.state,
       ...relatedResult,
       ...patternForward,
     });
   } catch (error: unknown) {
+    // A failed progress/completion receipt rolls the five writes back.
+    if (!relatedCommitted && savedCount > 0) stage = "related-learning-save";
     const message = errorMessage(error);
     const timedOut =
       error instanceof Error &&
@@ -753,6 +787,8 @@ export async function GET(req: Request) {
         receivedAt,
         delaySeconds,
         timedOut,
+        changeAudit,
+        relatedCommitted,
         failureReason: message,
         scanResponse: scanDiagnostics,
         durationMs: Date.now() - startedAt,
@@ -777,6 +813,8 @@ export async function GET(req: Request) {
         fetchedCount,
         savedCount,
         timedOut,
+        changeAudit,
+        relatedCommitted,
         failureReason: message,
       },
       { status: timedOut ? 504 : stage.startsWith("scan") ? 502 : 500 },

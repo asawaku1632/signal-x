@@ -1,16 +1,10 @@
 import { NextResponse } from "next/server";
 
 import { getAdminSession } from "@/app/lib/admin";
-import {
-  saveRelatedLearning,
-  type RelatedLearningStock,
-} from "@/app/lib/relatedLearning";
+import pool from "@/app/lib/postgres";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-export const maxDuration = 180;
-
-const SCAN_TIMEOUT_MS = 125_000;
 
 function getJstDateString(date = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
@@ -31,49 +25,41 @@ export async function POST(request: Request) {
     );
   }
 
-  const targetDate = getJstDateString();
+  const targetDate = new URL(request.url).searchParams.get("date") ?? getJstDateString();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate) ||
+      !Number.isFinite(Date.parse(targetDate)) ||
+      new Date(targetDate).toISOString().slice(0, 10) !== targetDate) {
+    return NextResponse.json({ success: false, error: "INVALID_DATE" }, { status: 400 });
+  }
 
   try {
-    const scanUrl = new URL("/api/scan?limit=1000", request.url);
-    const cookie = request.headers.get("cookie");
-    const scanResponse = await fetch(scanUrl, {
-      cache: "no-store",
-      headers: cookie ? { cookie } : undefined,
-      signal: AbortSignal.timeout(SCAN_TIMEOUT_MS),
-    });
-
-    if (!scanResponse.ok) {
-      throw new Error(
-        `scan api failed: ${scanResponse.status} ${scanResponse.statusText}`,
-      );
-    }
-
-    const scan = (await scanResponse.json()) as {
-      stocks?: RelatedLearningStock[];
-    };
-    const stocks = Array.isArray(scan.stocks) ? scan.stocks : [];
-
-    if (stocks.length === 0) {
-      throw new Error("scan api returned no stocks");
-    }
-
-    const result = await saveRelatedLearning(targetDate, stocks);
-
-    return NextResponse.json({
-      success: true,
-      targetDate,
-      scannedCount: stocks.length,
-      dailyStockResultsChanged: false,
-      ...result,
-    });
-  } catch (error) {
-    console.error("related learning rebuild failed:", error);
+    // Daily results retain prices but not the original pattern observations,
+    // scan order or input version. A new scan cannot safely fill those gaps.
+    const { rows } = await pool.query(
+      `SELECT (SELECT COUNT(*)::int FROM daily_stock_results WHERE date = $1::text) AS daily,
+              (SELECT COUNT(*)::int FROM pattern_learning_logs WHERE trade_date = $1::text::date) AS patterns,
+              (SELECT COUNT(*)::int FROM sector_learning_logs WHERE trade_date = $1::text::date) AS sectors,
+              (SELECT COUNT(*)::int FROM market_learning_logs WHERE trade_date = $1::text::date) AS market,
+              (SELECT COUNT(*)::int FROM experience_learning_logs WHERE trade_date = $1::text::date) AS experience,
+              (SELECT COUNT(*)::int FROM pattern_forward_observations WHERE trade_date = $1::text::date) AS observations`,
+      [targetDate],
+    );
     return NextResponse.json(
       {
         success: false,
         targetDate,
-        error: error instanceof Error ? error.message : String(error),
+        dailyStockResultsChanged: false,
+        relatedLearningChanged: false,
+        counts: rows[0],
+        error: "ORIGINAL_SCAN_REQUIRED",
+        message: "当初のスキャン入力を確認できないため、再取得と上書きを行いません。",
       },
+      { status: 409 },
+    );
+  } catch (error) {
+    console.error("related learning status check failed:", error);
+    return NextResponse.json(
+      { success: false, targetDate, error: "LEARNING_STATUS_UNAVAILABLE" },
       { status: 500 },
     );
   }

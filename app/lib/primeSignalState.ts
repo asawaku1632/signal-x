@@ -59,8 +59,8 @@ export async function releasePrimeSignalClaim(code: string) {
   );
 }
 
-export async function rearmPrimeSignals(currentHotCodes: string[]) {
-  const codes = currentHotCodes.map(String);
+export async function rearmPrimeSignals(verifiedCooledCodes: string[]) {
+  const codes = verifiedCooledCodes.map(String);
 
   await pool.query(
     `
@@ -69,7 +69,7 @@ export async function rearmPrimeSignals(currentHotCodes: string[]) {
           notification_claimed_at = NULL,
           updated_at = NOW()
       WHERE state = 'HOT'
-        AND NOT (code = ANY($1::text[]))
+        AND code = ANY($1::text[])
     `,
     [codes],
   );

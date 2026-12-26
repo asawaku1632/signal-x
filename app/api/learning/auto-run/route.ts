@@ -1,4 +1,7 @@
-import { NextRequest, NextResponse } from "next/server";
+import {
+  privateLearningResponse,
+  requireManualPatternAccess,
+} from "@/app/lib/learning/manualPatternAccess";
 import { runAutoLearning } from "@/app/lib/learning/autoLearningRunner";
 
 export const dynamic = "force-dynamic";
@@ -9,11 +12,14 @@ function toNumber(value: string | null, fallback: number): number {
   return Number.isFinite(num) ? num : fallback;
 }
 
-export async function GET(request: NextRequest) {
+export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
 
-    const mode = searchParams.get("mode") ?? "preview";
+    const mode = searchParams.get("mode") === "execute" ? "execute" : "preview";
+    const denied = await requireManualPatternAccess(request, mode);
+    if (denied) return denied;
+
     const judgeLimit = toNumber(searchParams.get("limit"), 100);
     const minSampleCount = toNumber(searchParams.get("minSampleCount"), 3);
 
@@ -23,19 +29,11 @@ export async function GET(request: NextRequest) {
       minSampleCount,
     });
 
-    return NextResponse.json(report);
-  } catch (error) {
-    return NextResponse.json(
-      {
-        success: false,
-        debugVersion: "V22_AUTO_AI_LEARNING_SYSTEM_0706",
-        checkedAt: new Date().toISOString(),
-        error:
-          error instanceof Error
-            ? error.message
-            : "auto learning failed",
-      },
-      { status: 500 }
+    return privateLearningResponse(report);
+  } catch {
+    return privateLearningResponse(
+      { success: false, error: "AUTO_RUN_FAILED" },
+      500,
     );
   }
 }

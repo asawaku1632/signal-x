@@ -3,7 +3,7 @@ import { notFound } from "next/navigation";
 import pool from "@/app/lib/postgres";
 import BottomNav from "@/app/components/BottomNav";
 import { getLearningOwnerSession } from "@/app/lib/learningOwner";
-import {chartPatternCatalog,getChartPatternCatalogItem} from "@/app/lib/chartPatternCatalog";
+import { getChartPatternCatalogItem } from "@/app/lib/chartPatternCatalog";
 import {detectChartPatterns} from "@/app/lib/chartPatternEngine";
 import { SCAN_SNAPSHOT_KEY } from "@/app/lib/scanSnapshot";
 import {
@@ -105,7 +105,10 @@ async function loadEvidence(code: string, at: string, patternId: string): Promis
 async function fetchDailyCandles(code: string, longHistory: boolean): Promise<{
   candles: Candle[];
   error: string | null;
+  requestedAt: number;
 }> {
+  // Crossing 16:00 JST during the request cannot make an earlier bar final.
+  const requestedAt = Date.now();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 4500);
   try {
@@ -115,7 +118,7 @@ async function fetchDailyCandles(code: string, longHistory: boolean): Promise<{
       signal: controller.signal,
       headers: { "User-Agent": "Mozilla/5.0" },
     });
-    if (!response.ok) return { candles: [], error: "日足データを取得できませんでした。既存のチャートで確認してください。" };
+    if (!response.ok) return { requestedAt, candles: [], error: "日足データを取得できませんでした。既存のチャートで確認してください。" };
     const data: unknown = await response.json();
     if (!data || typeof data !== "object") throw new Error("invalid chart response");
     const chart = (data as Record<string, unknown>).chart as { result?: Array<{
@@ -137,6 +140,7 @@ async function fetchDailyCandles(code: string, longHistory: boolean): Promise<{
       return [{ time, open, high, low, close, volume }];
     }).slice(longHistory?-150:-90);
     return {
+      requestedAt,
       candles,
       error: candles.length < 7
         ? "参考日足が不足しています。比較結果は表示できません。"
@@ -144,7 +148,7 @@ async function fetchDailyCandles(code: string, longHistory: boolean): Promise<{
     };
   } catch (error) {
     console.warn("private shape replay daily fetch failed", error instanceof Error ? error.message : "unknown");
-    return { candles: [], error: "参考日足の取得に失敗しました。既存のチャートから確認してください。" };
+    return { requestedAt, candles: [], error: "参考日足の取得に失敗しました。既存のチャートから確認してください。" };
   } finally {
     clearTimeout(timeout);
   }
@@ -314,12 +318,12 @@ export default async function PrivateShapeReplayPage({ searchParams }: Props) {
   }
   const fetched = await fetchDailyCandles(code, !isDoubleBottom);
   const policy=shapeReplayPolicy(evidence.timestamp,evidence.barTimestamp,evidence.dataSource)!;
-  const closed=closedReferenceCandles(fetched.candles,Date.now()) as Candle[];
+  const closed=closedReferenceCandles(fetched.candles, fetched.requestedAt) as Candle[];
   const candles=shapeReferenceCandles(closed,policy) as Candle[];
   const error=fetched.error||(candles.length<7?"照合対象日までの日足が不足しています。":null);
   const latest=closed.at(-1)??null;
   const followup=closed.filter(c=>jstDate(c.time)>jstDate(evidence.timestamp));
-  const retrievedAt=new Date().toLocaleString("ja-JP",{timeZone:"Asia/Tokyo"});
+  const requestedAt=new Date(fetched.requestedAt).toLocaleString("ja-JP",{timeZone:"Asia/Tokyo"});
   const replay = error||!isDoubleBottom ? null : inspectEarlierDailyCandles(candles);
   const last = candles[candles.length - 1] ?? null;
   const originalStage = classifyDoubleBottomReasons(evidence.reasons);
@@ -438,8 +442,8 @@ export default async function PrivateShapeReplayPage({ searchParams }: Props) {
             {!isDoubleBottom&&evidence.reasons?.length?<span className="block text-xs">{evidence.reasons.join(" ／ ")}</span>:null}</p>
           <p>{policy.includeAnchor
             ?policy.anchor+"の大引けまでの足を保存データで確認できるため、同日の日足も照合対象に含めます。"
-            :policy.anchor+"当日の完成日足を使えたと確認できないため、その日より前の日足で照合します。"}</p>
-          <p className="text-xs text-slate-600">日足は今回取得した参考データです。元の判定入力を保存したものではないため、足種や修正株価の違いで判定が異なる場合があります。保存日時は検出開始時刻とは限りません。</p>
+            :policy.anchor+"の完成日足を使えたか確認できないため、前日までで照合します。朝の判定に当日の日足を使うと、午後の値動きを含むおそれがあります。"}</p>
+          <p className="text-xs text-slate-600">日足は今回取得した参考データで、検出当時の完全再現ではありません。足の種類や株価の修正によって判定が変わる場合があります。保存日時は検出開始時刻とは限りません。</p>
         </section>
 
         {!error && isDoubleBottom && (
@@ -482,7 +486,7 @@ export default async function PrivateShapeReplayPage({ searchParams }: Props) {
         </section>}
         {!fetched.error&&<section className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 text-sm leading-6">
           <h2 className="font-black">その後・直近の日足はどうなった？</h2>
-          <p>取得日時 {retrievedAt} ／ 最新の対象日 {latest?jstDate(latest.time):"—"}</p>
+          <p>取得開始 {requestedAt}（日本時間） ／ 最新の対象日 {latest?jstDate(latest.time):"—"}</p>
           <p>最新終値 {yen(latest?.close??null)}</p>
           {latest&&replay&&<p className="mt-2 font-bold">照合したネックライン {yen(replay.neckline)}に対し、
             {latest.close>replay.neckline?"終値は上":latest.close===replay.neckline?"終値は同値":"終値は下"}です。

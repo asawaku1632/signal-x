@@ -1,4 +1,5 @@
 import pool from "@/app/lib/postgres";
+import type { PoolClient } from "pg";
 
 export type DailyStockResult = {
   id: string;
@@ -14,7 +15,16 @@ export type DailyStockResult = {
   createdAt: string;
 };
 
-function mapRow(row: any): DailyStockResult {
+type DailyStockRow = Pick<DailyStockResult, "id" | "date" | "code" | "name" | "result"> & {
+  score: number | string | null;
+  price: number | null;
+  next_price: number | null;
+  change_percent: number | null;
+  checked_at: string | null;
+  created_at: string;
+};
+
+function mapRow(row: DailyStockRow): DailyStockResult {
   return {
     id: row.id,
     date: row.date,
@@ -65,7 +75,8 @@ export async function saveDailyStocks(
     score?: number;
     aiPower?: number;
     price?: number;
-  }[]
+  }[],
+  client: PoolClient,
 ) {
   const validStocks = stocks.filter((stock) => {
     const price = stock.price ?? 0;
@@ -76,7 +87,7 @@ export async function saveDailyStocks(
   const invalidCount = stocks.length - validStocks.length;
 
   if (validStocks.length === 0) {
-    const totalResult = await pool.query(`
+    const totalResult = await client.query(`
       SELECT COUNT(*)::int AS total
       FROM daily_stock_results
     `);
@@ -88,6 +99,7 @@ export async function saveDailyStocks(
       invalidCount,
       conflictCount: 0,
       total: totalResult.rows[0]?.total ?? 0,
+      savedAt: undefined,
     };
   }
 
@@ -109,7 +121,7 @@ export async function saveDailyStocks(
     );
   });
 
-  const insertResult = await pool.query(
+  const insertResult = await client.query(
     `
     INSERT INTO daily_stock_results (
       id,
@@ -123,7 +135,7 @@ export async function saveDailyStocks(
     )
     VALUES ${placeholders.join(",")}
     ON CONFLICT (id) DO NOTHING
-    RETURNING id
+    RETURNING id, created_at::text AS saved_at
     `,
     values
   );
@@ -132,7 +144,7 @@ export async function saveDailyStocks(
   const conflictSkipped = validStocks.length - added;
   const skipped = invalidCount + conflictSkipped;
 
-  const totalResult = await pool.query(`
+  const totalResult = await client.query(`
     SELECT COUNT(*)::int AS total
     FROM daily_stock_results
   `);
@@ -143,6 +155,7 @@ export async function saveDailyStocks(
     validCount: validStocks.length,
     invalidCount,
     conflictCount: conflictSkipped,
+    savedAt: insertResult.rows[0]?.saved_at as string | undefined,
     total: totalResult.rows[0]?.total ?? 0,
   };
 }

@@ -1,7 +1,11 @@
 const TARGET = "https://signal-x-ppjg.vercel.app";
 
 const JOBS = {
+  // The opening watch primes the cache before the 09:18 prime check.
+  "prime-signal-open": "/api/cron/prime-signal",
   "prime-signal": "/api/cron/prime-signal",
+  // Split the opening hour so only 09:12 moves to 09:17 JST.
+  "favorite-ai-monitor-open": "/api/cron/favorite-ai-monitor",
   "favorite-ai-monitor": "/api/cron/favorite-ai-monitor",
   "favorite-ai-check": "/api/cron/favorite-ai-check",
   "golden-zone-0915": "/api/cron/golden-zone?slot=0915",

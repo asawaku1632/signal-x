@@ -17,7 +17,6 @@ type UpdateItem = {
   id: string;
   sourceRowId: string;
   code: string;
-  nextPrice: number;
   changePercent: number;
   result: DailyResult;
 };
@@ -99,6 +98,23 @@ export function isCronAuthorized(request: Request): boolean {
   );
 }
 
+// Only constant SQL aliases are accepted here. Apply the same eligibility
+// before picking the day, before LIMIT, and when counting the remaining work.
+function savedPrice(alias: "target" | "future" | "next_prices" | "source" | "daily") {
+  return `${alias}.price > 0 AND ${alias}.price < 'Infinity'::float8
+    AND ${alias}.created_at IS NOT NULL
+    AND ${alias}.code <> '' AND ${alias}.code = trim(${alias}.code)
+    AND ${alias}.id = ${alias}.date || '-' || ${alias}.code`;
+}
+
+const pendingDailyRow = `target.result = 'UNKNOWN'
+    AND target.checked_at IS NULL AND target.next_price IS NULL
+    AND ${savedPrice("target")}
+    AND NOT EXISTS (
+      SELECT 1 FROM public.daily_result_price_provenance existing
+      WHERE existing.daily_result_id = target.id
+    )`;
+
 async function findComparableDate(
   client: import("pg").PoolClient,
   todayJst: string,
@@ -111,9 +127,9 @@ async function findComparableDate(
       SELECT
         date,
         COUNT(*)::int AS saved_count,
-        COUNT(*) FILTER (WHERE price IS NOT NULL AND price > 0)::int AS priced_count,
+        COUNT(*) FILTER (WHERE ${savedPrice("daily")})::int AS priced_count,
         BOOL_OR(result = 'UNKNOWN') AS has_unknown
-      FROM daily_stock_results
+      FROM daily_stock_results daily
       WHERE date IS NOT NULL
       GROUP BY date
     ),
@@ -140,14 +156,11 @@ async function findComparableDate(
     INNER JOIN date_stats AS future_stats ON future_stats.date = pair.price_date
     INNER JOIN daily_stock_results AS target
       ON target.date = pair.target_date
-      AND target.result = 'UNKNOWN'
-      AND target.price IS NOT NULL
-      AND target.price > 0
+      AND ${pendingDailyRow}
     INNER JOIN daily_stock_results AS future
       ON future.date = pair.price_date
       AND future.code = target.code
-      AND future.price IS NOT NULL
-      AND future.price > 0
+      AND ${savedPrice("future")}
     GROUP BY pair.target_date, pair.price_date,
       target_stats.saved_count, future_stats.priced_count
     ORDER BY pair.target_date ${priority === "newest" ? "DESC" : "ASC"}
@@ -181,11 +194,11 @@ async function bulkUpdateDailyResults(
   const values: unknown[] = [];
   const placeholders = updates.map((item, index) => {
     const base = index * 4;
-    values.push(item.id, item.nextPrice, item.changePercent, item.result);
+    values.push(item.id, item.sourceRowId, item.changePercent, item.result);
 
     return `(
       $${base + 1}::text,
-      $${base + 2}::double precision,
+      $${base + 2}::text,
       $${base + 3}::double precision,
       $${base + 4}::text
     )`;
@@ -193,17 +206,20 @@ async function bulkUpdateDailyResults(
 
   const result = await client.query(
     `
-    WITH update_values (id, next_price, change_percent, result) AS (
+    WITH update_values (id, source_row_id, change_percent, result) AS (
       VALUES ${placeholders.join(",")}
     )
     UPDATE daily_stock_results AS daily
     SET
-      next_price = update_values.next_price,
+      next_price = source.price,
       change_percent = update_values.change_percent,
       result = update_values.result,
       checked_at = NOW()
     FROM update_values
+    JOIN daily_stock_results source ON source.id = update_values.source_row_id
     WHERE daily.id = update_values.id
+      AND source.code = daily.code AND source.date > daily.date
+      AND ${savedPrice("source")}
       AND daily.result = 'UNKNOWN'
     `,
     values,
@@ -245,12 +261,42 @@ async function saveDailyResultProvenance(
     INNER JOIN daily_stock_results AS target ON target.id = ids.daily_result_id
     INNER JOIN daily_stock_results AS source ON source.id = ids.source_row_id
     WHERE target.result IN ('WIN', 'LOSE', 'HOLD')
-      AND source.price IS NOT NULL AND source.price > 0
+      AND target.next_price = source.price AND source.code = target.code
+      AND source.date > target.date AND source.created_at IS NOT NULL
     ON CONFLICT (daily_result_id) DO NOTHING
     `,
     values,
   );
   return result.rowCount ?? 0;
+}
+
+// Read back the stored values, including changes from database triggers,
+// before advancing experience logs. No tolerance or historical backfill.
+async function verifyDailyEvidence(
+  client: import("pg").PoolClient,
+  updates: UpdateItem[],
+  targetDate: string,
+  priceDate: string,
+) {
+  if (!updates.length) return;
+  const verified = await client.query(`
+    SELECT COUNT(*)::int AS matched
+    FROM daily_stock_results target
+    JOIN public.daily_result_price_provenance v ON v.daily_result_id = target.id
+    JOIN daily_stock_results source ON source.id = v.source_row_id
+    WHERE target.id IN (${updates.map((_, i) => `$${i + 3}::text`).join(",")})
+      AND target.date = $1 AND source.date = $2
+      AND v.trade_date = target.date::date AND v.source_trade_date = source.date::date
+      AND v.code = target.code AND v.code = source.code
+      AND ${savedPrice("target")} AND ${savedPrice("source")}
+      AND v.source_table = 'daily_stock_results'
+      AND target.next_price = source.price AND v.source_price = source.price
+      AND v.source_snapshot_created_at = source.created_at
+      AND v.judged_result = target.result AND target.checked_at IS NOT NULL
+  `, [targetDate, priceDate, ...updates.map(item => item.id)]);
+  if (Number(verified.rows[0]?.matched) !== updates.length) {
+    throw new Error("Daily price evidence mismatch; transaction rolled back");
+  }
 }
 
 async function bulkUpdateExperienceLogs(
@@ -314,19 +360,11 @@ async function runBatch(
       return null;
     }
 
+    // Preserve float8 precision for the existing JS threshold calculation.
+    // The stored price itself is copied from the locked row entirely in SQL.
+    await client.query("SET LOCAL extra_float_digits = 3");
     const targetResult = await client.query(
       `
-      WITH next_prices AS (
-        SELECT DISTINCT ON (code)
-          id,
-          code,
-          price
-        FROM daily_stock_results
-        WHERE date = $1
-          AND price IS NOT NULL
-          AND price > 0
-        ORDER BY code, created_at DESC, id ASC
-      )
       SELECT
         target.id,
         target.code,
@@ -334,15 +372,14 @@ async function runBatch(
         next_prices.id AS source_row_id,
         next_prices.price AS next_price
       FROM daily_stock_results AS target
-      INNER JOIN next_prices
-        ON next_prices.code = target.code
+      INNER JOIN daily_stock_results next_prices
+        ON next_prices.code = target.code AND next_prices.date = $1
+        AND ${savedPrice("next_prices")}
       WHERE target.date = $2
-        AND target.result = 'UNKNOWN'
-        AND target.price IS NOT NULL
-        AND target.price > 0
+        AND ${pendingDailyRow}
       ORDER BY target.score DESC, target.created_at ASC, target.id ASC
       LIMIT $3
-      FOR UPDATE OF target SKIP LOCKED
+      FOR UPDATE OF target SKIP LOCKED FOR SHARE OF next_prices SKIP LOCKED
       `,
       [target.priceDate, target.targetDate, batchSize],
     );
@@ -356,7 +393,6 @@ async function runBatch(
         id: String(row.id),
         sourceRowId: String(row.source_row_id),
         code: String(row.code).trim(),
-        nextPrice,
         changePercent,
         result: judgeResult(changePercent),
       };
@@ -370,6 +406,7 @@ async function runBatch(
     if (provenanceCount !== updatedCount) {
       throw new Error("daily result provenance incomplete; transaction rolled back");
     }
+    await verifyDailyEvidence(client, updates, target.targetDate, target.priceDate);
     const experienceUpdatedCount = await bulkUpdateExperienceLogs(
       client,
       target.targetDate,
@@ -382,16 +419,13 @@ async function runBatch(
       `
       WITH next_codes AS (
         SELECT DISTINCT code
-        FROM daily_stock_results
-        WHERE date = $2
-          AND price IS NOT NULL
-          AND price > 0
+        FROM daily_stock_results source
+        WHERE date = $2 AND ${savedPrice("source")}
       )
       SELECT
         COUNT(*)::int AS remaining_count,
         COUNT(*) FILTER (
-          WHERE target.price IS NOT NULL
-            AND target.price > 0
+          WHERE ${pendingDailyRow}
             AND target.code IN (SELECT code FROM next_codes)
         )::int AS comparable_remaining_count
       FROM daily_stock_results AS target

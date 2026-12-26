@@ -1,3 +1,4 @@
+import { alertBarLabel } from "@/app/lib/intradayEvidence";
 import { NextResponse } from "next/server";
 import { requireCronAuth } from "@/app/lib/cronAuth";
 import {
@@ -11,6 +12,8 @@ import { pushWebToAll } from "@/app/lib/push/userPush";
 import { getTseCashSessionStatus } from "@/app/lib/technicalObservation/tseMarketCalendar";
 
 type Stock = {
+  dataSource?: string;
+  latestBarTimestamp?: number;
   code: string;
   name?: string;
   price?: number;
@@ -43,17 +46,24 @@ export async function GET(req: Request) {
 
   const scanJson = await scanRes.json();
   const stocks: Stock[] = Array.isArray(scanJson?.stocks) ? scanJson.stocks : [];
-  const hotStocks = stocks
-    .filter((stock) => Number(stock.score ?? stock.aiPower ?? 0) >= PRIME_SIGNAL_SCORE)
+  const verified = stocks.filter((stock) =>
+    alertBarLabel(stock, scanJson) && Number.isFinite(stock.price) && Number(stock.price) > 0 &&
+    Number.isFinite(stock.score ?? stock.aiPower));
+  const hotStocks = verified
+    .filter((stock) => Number(stock.score ?? stock.aiPower) >= PRIME_SIGNAL_SCORE)
     .sort((a, b) => Number(b.score ?? b.aiPower ?? 0) - Number(a.score ?? a.aiPower ?? 0));
 
-  await rearmPrimeSignals(hotStocks.map((stock) => String(stock.code)));
+  // Missing/stale symbols are unknown, not evidence that a HOT signal cooled.
+  const cooled = verified.filter((s) => Number(s.score ?? s.aiPower) < PRIME_SIGNAL_SCORE);
+  if (cooled.length) await rearmPrimeSignals(cooled.map((s) => String(s.code)));
 
   const notifications = [];
 
   for (const stock of hotStocks) {
     const score = Number(stock.score ?? stock.aiPower ?? 0);
     const price = Number(stock.price ?? 0);
+    const quoteTime = alertBarLabel(stock, scanJson);
+    if (!quoteTime) continue;
     const claimed = await claimPrimeSignal(stock.code, score);
 
     if (!claimed) {
@@ -61,10 +71,12 @@ export async function GET(req: Request) {
       continue;
     }
 
+    const title = "👑 SIGNALX 大本命シグナル";
+    const body = `${stock.code} ${stock.name ?? ""}｜AI ${score}｜${quoteTime}の足（遅延あり） ${Math.round(price).toLocaleString()}円`;
     const push = await pushWebToAll({
-      title: "👑 SIGNALX 大本命シグナル",
-      body: `${stock.code} ${stock.name ?? ""}｜AI ${score}${price > 0 ? `｜現在 ${Math.round(price).toLocaleString()}円` : ""}`,
-      url: `/analysis/${stock.code}?source=prime&sourceTitle=${encodeURIComponent("SIGNALX 大本命シグナル")}&sourceDetail=${encodeURIComponent(`${stock.code} ${stock.name ?? ""}｜AI ${score}${price > 0 ? `｜現在 ${Math.round(price).toLocaleString()}円` : ""}`)}`,
+      title,
+      body,
+      url: `/analysis/${stock.code}?source=prime&sourceTitle=${encodeURIComponent("SIGNALX 大本命シグナル")}&sourceDetail=${encodeURIComponent(body)}`,
       tag: `signalx-prime-${stock.code}`,
     }, "prime");
 

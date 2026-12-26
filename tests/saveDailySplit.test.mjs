@@ -35,7 +35,7 @@ test("critical daily save no longer awaits time-heavy date-only enrichment", () 
     assert.doesNotMatch(daily, new RegExp(symbol), `Move ${symbol} to the post-save job`);
     assert.match(post, new RegExp(symbol), `Post-save job must retain ${symbol}`);
   }
-  assert.match(daily, /await saveDailyStocks\(targetDate, stocks\)/);
+  assert.match(daily, /client => saveDailyStocks\(targetDate, stocks, client\)/);
   assert.match(daily, /await saveRelatedLearning\(targetDate, stocks\)/);
   assert.match(daily, /await savePatternForwardObservations\(targetDate, stocks\)/);
 });

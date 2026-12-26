@@ -51,7 +51,15 @@ test("cash-market session: never show a stale overnight reference as today's ord
 
 test("outdated data and too few samples fail closed", () => {
   assert.deepEqual(
-    estimateOvernightBuyLimit(dailyCandles(), new Date("2026-10-27T00:00:00Z")),
+    estimateOvernightBuyLimit(dailyCandles(), new Date("2026-10-26T23:59:59Z")),
+    { status: "stale" },
+  );
+  // The normal display closes at 09:00 JST. The separate morning
+  // recheck still has to reject an old reference at that instant.
+  const opening = new Date("2026-10-27T00:00:00Z");
+  assert.deepEqual(estimateOvernightBuyLimit(dailyCandles(), opening), {status: "market_open"});
+  assert.deepEqual(
+    estimateOvernightBuyLimit(dailyCandles(), opening, {forMorningRecheck: true}),
     { status: "stale" },
   );
   assert.deepEqual(

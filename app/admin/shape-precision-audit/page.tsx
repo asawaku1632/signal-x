@@ -410,7 +410,7 @@ export default async function ShapePrecisionAuditPage({ searchParams }: Props) {
           <h2 className="text-lg font-black">実際のチャートを確認するサンプル（最大15銘柄）</h2>
           <p className="mt-2 text-xs leading-6 text-slate-600">
             銘柄コード順に母集団から間隔を空けて抽出し、判定理由の種類（ダブルボトム以外は信頼度帯）ごとに抽出します。
-            AI POWERや株価の高い順ではありません。判定時と現在では株価や形が変わるため、日時も確認してください。
+            AI POWERや株価の高い順ではありません。チャートを開いて目視確認するときは、保存日時と表示中の足の日時を比べてください。判定後に株価や形が変わっている場合があります。
           </p>
           <div className="mt-3 space-y-2">
             {samples.length ? samples.map(({ stock, confidence, breakout }) => (

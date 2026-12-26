@@ -16,16 +16,20 @@ function entryGuide(entryPrice: number, currentPrice: number) {
   return `⚠️ 上昇しすぎ・追いかけ買い注意\n基準価格から +${rate}%（目安上限 ${yen(upper)}）`;
 }
 
-export function favoriteBuyMessage(monitor: FavoriteAiMonitor, publicUrl: string, currentPrice = monitor.entryPrice) {
+export function favoriteBuyMessage(
+  monitor: FavoriteAiMonitor, publicUrl: string, currentPrice: number, quoteTime: string, retry = false,
+) {
   return withSingleLineBrand(
-    `🟢 お気に入り銘柄が買い条件成立\n\n` +
+    (retry ? "【再送】監視開始時の記録です。新規の合図ではありません。\n" :
+      "🟢 お気に入り銘柄が買い条件成立\n") +
+    `${quoteTime}の足（遅延あり） 参考値 ${yen(currentPrice)}\n\n` +
     `${monitor.code} ${monitor.name}\n` +
     `AI POWER ${monitor.aiPower}\n\n` +
     `💹 基準価格 ${yen(monitor.entryPrice)}\n` +
     `🎯 利確目標 ${yen(monitor.takeProfit)}\n` +
     `🛡 損切ライン ${yen(monitor.stopLoss)}\n\n` +
     `${entryGuide(monitor.entryPrice, currentPrice)}\n\n` +
-    `SIGNALXがここから監視します。\n\n` +
+    (retry ? "" : "SIGNALXがここから監視します。\n\n") +
     `👇 個別AI解析\n${publicUrl}/analysis/${monitor.code}`
   );
 }

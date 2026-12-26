@@ -1,7 +1,8 @@
 import pool from "@/app/lib/postgres";
-import { isTseTradingDate } from "@/app/lib/technicalObservation/tseMarketCalendar";
+import { isTseTradingDate, TSE_MARKET_CALENDAR_COVERAGE } from "@/app/lib/technicalObservation/tseMarketCalendar";
 import {
   classifyLearningSave,
+  describeRecovery,
   type MonitorLog,
 } from "@/app/lib/learning/learningSaveMonitor";
 
@@ -43,6 +44,9 @@ function getPreviousWeekday(date = new Date()) {
   const cursor = new Date(date);
   do {
     cursor.setUTCDate(cursor.getUTCDate() - 1);
+    // The previous session is optional. The first covered trading day
+    // must remain monitorable without inferring a holiday in the prior year.
+    if (getJstDateString(cursor) < TSE_MARKET_CALENDAR_COVERAGE.startDate) return null;
   } while (!isJstBusinessDay(cursor));
   return getJstDateString(cursor);
 }
@@ -75,7 +79,7 @@ export async function getLearningSaveStatus(now = new Date()) {
       `SELECT status, message, http_status, details, created_at
        FROM cron_run_logs
        WHERE route = $1 AND details->>'targetDate' = $2
-       ORDER BY created_at DESC`,
+       ORDER BY created_at DESC, id DESC`,
       [SAVE_ROUTE, today],
     ),
   ]);
@@ -91,6 +95,7 @@ export async function getLearningSaveStatus(now = new Date()) {
     logs: logs as MonitorLog[],
     nowMs: now.getTime(),
   });
+  const recovery = describeRecovery(logs, savedCount, monitor);
   const latestSavedDate = summary.latest_saved_date
     ? String(summary.latest_saved_date).slice(0, 10)
     : null;
@@ -100,7 +105,11 @@ export async function getLearningSaveStatus(now = new Date()) {
     SCHEDULER_DELAY: `保存Cronが${Math.floor(monitor.delaySeconds / 60)}分遅延しました`,
     SCAN_FAILED: "Scanまたは保存対象銘柄の取得に失敗しました",
     DB_SAVE_FAILED: "日次スナップショットのDB保存に失敗しました",
-    POST_SAVE_FAILED: "日次データは保存済みですが、追加学習の完了を確認できません",
+    POST_SAVE_FAILED: recovery.state === "PARTIAL"
+      ? `日次は保存済みです。異常な変化率の${recovery.excluded}件を除いて関連学習を保存しました`
+      : recovery.state === "RETRY_UNCONFIRMED"
+        ? "日次は保存済みです。自動再試行後も関連学習の完了を確認できません"
+        : "日次データは保存済みですが、追加学習の完了を確認できません",
     CRON_STALLED: "保存Cronが開始後に停止または長時間実行中です",
   };
   const alerts = businessDay && alertByClassification[monitor.classification]
@@ -118,6 +127,7 @@ export async function getLearningSaveStatus(now = new Date()) {
     savedCount,
     judgedCount: toNumber(todayStats.judged_count),
     unknownCount: toNumber(todayStats.unknown_count),
+    recovery,
     latestCron: monitor.latest,
     lastError: monitor.error,
     classification: monitor.classification,

@@ -6,11 +6,15 @@ import { useSearchParams } from "next/navigation";
 import BottomNav from "@/app/components/BottomNav";
 import AiScoreTierBadge from "@/app/components/stock/AiScoreTierBadge";
 import { AI_SCORE_TIER_LEGEND } from "@/app/lib/aiScoreTier";
+import { isPreviousSession, quoteLabel } from "@/app/lib/scanQuoteLabel";
 import { scanDisplayLabels } from "@/app/lib/scanDisplayLabels";
 import { rankDailyScanCandidates } from "@/app/lib/scanDailyRanking";
 import type { ScanDetectedPattern } from "@/app/components/scan/DetectedPatternSummary";
 
 type Stock = {
+  latestBarTimestamp?: number;
+  dataSource?: string;
+  quote?: ReturnType<typeof quoteLabel>;
   code: string;
   name: string;
   score: number;
@@ -112,16 +116,22 @@ function ScanMobileContent() {
   const [showMore, setShowMore] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [fetchError, setFetchError] = useState<FetchError>(null);
-  const fetchingRef = useRef(false);
+  const activeRequest = useRef<AbortController | null>(null);
+  const cancelRequest = useCallback(() => {
+    const current = activeRequest.current;
+    activeRequest.current = null;
+    current?.abort();
+  }, []);
 
   const fetchStocks = useCallback(async () => {
-    if (fetchingRef.current) return;
-    fetchingRef.current = true;
+    if (activeRequest.current) return;
     const controller = new AbortController();
+    activeRequest.current = controller;
     const timeoutId = window.setTimeout(() => controller.abort(), 90_000);
     try {
-      setFetchError(null);
-      if (stocks.length === 0) setLoading(true);
+      // Keep existing cards visible during a refresh. Result counts must
+      // not re-create the callback and trigger another network request.
+      setLoading(true);
       const params = new URLSearchParams({ limit: "1200" });
       if (signalFilter === "market-hot" || signalFilter === "market-watch") {
         params.set("filter", signalFilter);
@@ -133,10 +143,12 @@ function ScanMobileContent() {
       });
       if (!response.ok) throw new Error("scan api error: " + response.status);
       const json = await response.json();
+      if (activeRequest.current !== controller) return;
       const list: Stock[] = Array.isArray(json)
         ? json : Array.isArray(json?.stocks) ? json.stocks : [];
       if (list.length === 0) throw new Error("scan api returned empty stocks");
-      setStocks(list);
+      setStocks(list.map((stock) => ({ ...stock, quote: quoteLabel(stock, json) })));
+      setFetchError(null);
       setTotalStocks(Number(json?.totalStockList ?? list.length));
       const savedAt = typeof json?.updatedAt === "string" ? new Date(json.updatedAt) : null;
       setLastUpdated(savedAt && Number.isFinite(savedAt.getTime()) ? savedAt : null);
@@ -147,6 +159,7 @@ function ScanMobileContent() {
         latest: typeof json?.latestQuoteDateJst === "string" ? json.latestQuoteDateJst : null,
       });
     } catch (error) {
+      if (activeRequest.current !== controller) return;
       if (error instanceof DOMException && error.name === "AbortError") {
         setFetchError("timeout");
       } else {
@@ -155,17 +168,22 @@ function ScanMobileContent() {
       }
     } finally {
       window.clearTimeout(timeoutId);
-      fetchingRef.current = false;
-      setLoading(false);
+      if (activeRequest.current === controller) {
+        activeRequest.current = null;
+        setLoading(false);
+      }
     }
-  }, [signalFilter, stocks.length]);
+  }, [signalFilter]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- Initial snapshot fetch on mount.
     void fetchStocks();
     const timer = window.setInterval(() => void fetchStocks(), 60_000);
-    return () => window.clearInterval(timer);
-  }, [fetchStocks]);
+    return () => {
+      window.clearInterval(timer);
+      cancelRequest();
+    };
+  }, [fetchStocks, cancelRequest]);
 
   const filteredStocks = useMemo(
     () => rankDailyScanCandidates(stocks, {
@@ -178,7 +196,9 @@ function ScanMobileContent() {
   const quoteIsCurrent = Boolean(
     marketDateJst && quoteDateRange.latest && marketDateJst === quoteDateRange.latest,
   );
-  const savedDataView = marketClosed || !quoteIsCurrent;
+  const savedDataView = marketClosed || !quoteIsCurrent || Boolean(fetchError) ||
+    topFive.some((stock) => stock.quote?.historical !== false);
+  const previousSession = isPreviousSession(marketDateJst, quoteDateRange.oldest, quoteDateRange.latest);
   const displayLabels = scanDisplayLabels(savedDataView);
   const activeBudget = budgetOptions.find((item) => item.value === budgetFilter);
   const activeSort = sortOptions.find((item) => item.value === sortMode);
@@ -206,7 +226,9 @@ function ScanMobileContent() {
                 {savedDataView ? "保存データの注目 TOP5" : "今日の注目 TOP5"}
               </h1>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                株価基準日 {quoteDateRange.latest ?? "確認中"} ・保存AI評価の参考候補
+                {previousSession ? "前営業日の保存データを表示中" :
+                  savedDataView ? "保存データを含みます。銘柄ごとの日時を確認してください" :
+                  "株価には遅れがあります。時刻は日本時間です"}
               </p>
             </div>
             <span className="shrink-0 text-xs font-bold text-slate-500 dark:text-slate-400">
@@ -309,11 +331,11 @@ function ScanMobileContent() {
         <details className="mt-4 rounded-2xl border border-slate-200 bg-white p-3 text-sm dark:border-slate-700 dark:bg-slate-900">
           <summary className="cursor-pointer font-bold text-slate-700 dark:text-slate-200">データの日時・ランキングの見方</summary>
           <div className="mt-2 space-y-1 text-xs leading-6 text-slate-600 dark:text-slate-300">
-            <p>{displayLabels.description}</p>
+            {savedDataView && !marketClosed ? <p>保存済みの分析結果です。</p> : <p>{displayLabels.description}</p>}
             <p>株価基準日：{quoteDateRange.latest ?? "未確認"}。古いデータが混在する場合の最古日：{quoteDateRange.oldest ?? "未確認"}</p>
             <p>{marketClosed ? "分析保存" : "最終更新"}：{lastUpdated ? lastUpdated.toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" }) : "不明"}（日本時間）</p>
             <p>監視 {totalStocks || stocks.length} 銘柄、取得 {stocks.length} 件。順位は取得済み候補の範囲内で計算しています。</p>
-            {savedDataView && <p className="font-bold text-amber-700 dark:text-amber-300">休場日または当日株価未確認のため、保存データを表示しています。</p>}
+            {savedDataView && <p className="font-bold text-amber-700 dark:text-amber-300">銘柄ごとの株価の日時と、分析の保存時刻は異なります。</p>}
             <p>{AI_SCORE_TIER_LEGEND}</p>
             <p>AI評価は過去の実測勝率ではなく、株価上昇や買い時を保証しません。購入前に当日のチャートと出来高をご確認ください。</p>
           </div>
@@ -354,6 +376,10 @@ function CompactStockCard({ stock, rank }: { stock: Stock; rank: number }) {
             </p>
           </div>
         </div>
+        <p className={"mt-1.5 text-xs font-semibold tabular-nums " +
+          (stock.quote?.historical === false ? "text-slate-600 dark:text-slate-300" : "text-amber-800 dark:text-amber-300")}>
+          {stock.quote?.text ?? "株価の日時を確認できません"}
+        </p>
         <dl className="mt-2 grid grid-cols-3 gap-1 rounded-xl bg-slate-50 px-2 py-2.5 dark:bg-slate-800">
           <div className="min-w-0 text-center">
             <dt className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">参考株価</dt>

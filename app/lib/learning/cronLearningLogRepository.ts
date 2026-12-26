@@ -77,11 +77,13 @@ async function ensureCronLearningLogsTable() {
 }
 
 export async function createCronLearningLog(
-  input: CreateCronLearningLogInput
+  input: CreateCronLearningLogInput,
+  db: Pick<typeof pool, "query"> = pool,
 ): Promise<CronLearningLog | null> {
-  await ensureCronLearningLogsTable();
+  // The cron transaction has already checked this table for today's success.
+  if (db === pool) await ensureCronLearningLogsTable();
 
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `
     INSERT INTO cron_learning_logs (
       status,
@@ -196,7 +198,7 @@ export async function getRecentCronLearningLogs(limit = 20): Promise<CronLearnin
     [safeLimit]
   );
 
-  return rows.map((row: any) => ({
+  return rows.map((row: Record<string, unknown>) => ({
     id: toNumber(row.id),
     status: String(row.status) as CronLearningLogStatus,
     debugVersion: String(row.debug_version),

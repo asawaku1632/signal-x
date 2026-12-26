@@ -5,7 +5,7 @@
  * historical distribution of positive overnight opening gaps. It does not
  * predict tomorrow's open, guarantee execution, or place orders.
  */
-import { roundDownToTseOrderTick } from "./tseOrderTick";
+import { roundDownToTseOrderTick } from "./tseOrderTick.ts";
 
 export type DailyCandle = {
   time: number; // Yahoo epoch seconds (daily bar)

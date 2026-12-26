@@ -11,8 +11,9 @@ test("forward study is scheduled twice on weekdays at 17:10 and 18:10 JST",()=>{
  assert.deepEqual(forward.map(x=>x.schedule).sort(),["10 8 * * 1-5","10 9 * * 1-5"]);
 });
 
-test("all 10 existing notification schedules stay untouched",()=>{
- const existing=config.crons.filter(x=>x.path!=="/api/run?job=ema-forward-shadow");
+test("all original notification jobs remain mapped with a separate opening-hour schedule",()=>{
+ const existing=config.crons.filter(x=>x.path!=="/api/run?job=ema-forward-shadow" &&
+   x.path!=="/api/run?job=favorite-ai-monitor-open" && x.path!=="/api/run?job=prime-signal-open");
  assert.equal(existing.length,10);
  const paths=existing.map(x=>x.path);
  for(const job of ["prime-signal","favorite-ai-monitor","favorite-ai-check",

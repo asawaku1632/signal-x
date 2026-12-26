@@ -36,15 +36,21 @@ test("通常勝率と本当の0%を表示する", () => {
 });
 
 test("判定待ち、HOLDのみ、データなしを0%と区別する", () => {
-  assert.equal(
-    getWinRateDisplay(counts({ total: 20, unknown: 20 })).label,
-    "判定待ち",
-  );
-  assert.equal(
-    getWinRateDisplay(counts({ total: 960, hold: 960 })).label,
-    "方向性判定なし",
-  );
-  assert.equal(getWinRateDisplay(counts()).label, "--");
+  assert.deepEqual(getWinRateDisplay(counts({ total: 20, unknown: 20 })), {
+    state: "waiting", winRate: null, label: "判定待ち", showBar: false,
+    detail: "0勝 0敗 / 未判定20件",
+  });
+  assert.deepEqual(getWinRateDisplay(counts({ total: 960, hold: 960 })), {
+    state: "no_direction", winRate: null, label: "HOLDのみ（勝率対象外）", showBar: false,
+    detail: "HOLD 960件 / WIN・LOSEなし",
+  });
+  assert.deepEqual(getWinRateDisplay(counts()), {
+    state: "no_data", winRate: null, label: "--", showBar: false, detail: "0勝 0敗",
+  });
+  const mixed = getWinRateDisplay(counts({ total: 20, unknown: 1, hold: 19 }));
+  assert.equal(mixed.state, "waiting");
+  assert.equal(mixed.winRate, null);
+  assert.equal(mixed.showBar, false);
 });
 
 test("UNKNOWNが残る勝率だけを暫定表示する", () => {
@@ -91,7 +97,10 @@ test("両画面は共通表示関数を使い、差分はpt表記にする", () 
 
 test("save-daily-liteもAsia/Tokyo基準の日付を使う", () => {
   const source = readFileSync("app/api/learning/save-daily-lite/route.ts", "utf8");
-  assert.match(source, /timeZone: "Asia\/Tokyo"/);
-  assert.match(source, /const today = getJstDateString\(\)/);
+  assert.match(source, /GET as saveDaily.*learning\/save-daily\/route/);
+  assert.match(source, /return saveDaily\(request\)/);
+  const main = readFileSync("app/api/learning/save-daily/route.ts", "utf8");
+  assert.match(main, /timeZone: "Asia\/Tokyo"/);
+  assert.match(main, /const targetDate = getJstDateString\(\)/);
   assert.doesNotMatch(source, /toISOString\(\)\.split\("T"\)/);
 });

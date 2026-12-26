@@ -1,18 +1,37 @@
 import test from "node:test";
+import { shapePage, morning } from "./shapeUiFixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 const read = p => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 
-test("owner-only stock layout shows collapsed summary above regular detail; nonowner gets ONLY children", () => {
-  const layout = read("app/analysis/[code]/layout.tsx");
-  const ownerGate = layout.indexOf("if(!isOwner)return <>{children}</>");
-  const card = layout.indexOf("<OwnerCandleNineSummary key={code}");
-  const regularDetail = layout.indexOf("{children}", card);
-  assert.ok(ownerGate >= 0 && card > ownerGate && regularDetail > card);
-  assert.ok(layout.indexOf('href={"/admin/new-buy-events?',card) > card);
-  assert.match(layout,/getLearningOwnerSession/);
-  assert.match(layout,/\^\[0-9A-Za-z\]\{4,5\}\$/);
+test("non-owners and malformed stock codes get only the main detail with no research query", async () => {
+  const file = "app/analysis/[code]/layout.tsx";
+  assert.match(read(file), /getLearningOwnerSession/);
+  assert.match(read(file), /\^\[0-9A-Za-z\]\{4,5\}\$/);
+  const queries = [];
+  for (const [owner, code] of [[false, "1234"], [true, "123"], [true, "123456"], [true, "12!4"]]) {
+    const render = shapePage(file, { owner, query: (...args) => queries.push(args) });
+    assert.equal(await render({ children: "main-detail", params: Promise.resolve({ code }) }), "main-detail");
+  }
+  assert.equal(queries.length, 0);
+});
+
+test("owners see main detail first, then the private widget and code-specific links", async () => {
+  const queries = [];
+  const render = shapePage("app/analysis/[code]/layout.tsx", {
+    query(sql, params) {
+      queries.push({ sql, params: [...params] });
+      return { rows: [{ updated_at: morning, patterns: [{ id: "pattern002" }, { id: "unknown" }] }] };
+    },
+  });
+  const html = await render({ children: "main-detail", params: Promise.resolve({ code: "1234a" }) });
+  assert.equal(queries.length, 1);
+  assert.deepEqual(queries[0].params, ["fixture", "1234a"]);
+  assert.match(queries[0].sql, /WHERE d\.snapshot_key=\$1 AND stock->>'code'=\$2/);
+  assert.match(html, /^main-detail[\s\S]*owner-card-1234A[\s\S]*href="\/admin\/new-buy-events\?code=1234a" data-prefetch="false"/);
+  assert.match(html, /replay\?code=1234a&amp;at=[^"]+&amp;pattern=pattern002" data-prefetch="false"/);
+  assert.doesNotMatch(html, /pattern=unknown/);
 });
 
 test("owner-only accordion automatically resolves header verdict once on detail mount", () => {

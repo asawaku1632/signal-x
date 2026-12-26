@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
+import type { PoolClient } from "pg";
+import { isCronAuthorized } from "@/app/lib/learning/checkDailyRunner";
+import { DAILY_PATTERN_CAPACITY, PATTERN_JUDGE_BATCH_SIZE } from "@/app/lib/learning/patternJudgeEngine";
 import { runAutoLearning } from "@/app/lib/learning/autoLearningRunner";
 import { createCronLearningLog } from "@/app/lib/learning/cronLearningLogRepository";
 import { runEvolutionLogger } from "@/app/lib/learning/evolutionLogger";
@@ -10,31 +13,7 @@ import { getJstDateString } from "@/app/lib/learning/learningSaveStatus";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-const DEBUG_VERSION = "V24_5_DAILY_LEARNING_CRON_SUMMARY_0710";
-
-function isAuthorized(request: NextRequest): boolean {
-  const cronSecret = process.env.CRON_SECRET;
-
-  const userAgent = request.headers.get("user-agent") ?? "";
-  const isVercelCron = userAgent.toLowerCase().includes("vercel-cron");
-
-  const authHeader = request.headers.get("authorization") ?? "";
-  const bearerToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : "";
-
-  const querySecret = request.nextUrl.searchParams.get("secret") ?? "";
-
-  if (cronSecret) {
-    return (
-      bearerToken === cronSecret ||
-      querySecret === cronSecret ||
-      isVercelCron
-    );
-  }
-
-  return process.env.NODE_ENV !== "production";
-}
+const DEBUG_VERSION = "DAILY_LEARNING_VERIFIED_BATCH_V1";
 
 function toSafeNumber(value: string | null, fallback: number): number {
   const num = Number(value ?? fallback);
@@ -78,19 +57,156 @@ function logCronStage(
   );
 }
 
+async function runLearningDay(
+  runId: string, targetDate: string, limit: number, minSampleCount: number,
+  useDailyCapacity: boolean,
+) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    // A transaction lock survives pooler transaction mode. READ COMMITTED
+    // gives the subsequent success check a new snapshot after lock acquisition.
+    const lock = await client.query(
+      "SELECT pg_try_advisory_xact_lock(hashtext('signalx.daily-learning'), $1::int) AS acquired",
+      [Number(targetDate.replaceAll("-", ""))],
+    );
+    if (lock.rows[0]?.acquired !== true) {
+      await client.query("ROLLBACK");
+      return {
+        skipped: true as const,
+        response: NextResponse.json({
+          success: true, skipped: true, reason: "DAILY_LEARNING_ALREADY_RUNNING", targetDate,
+        }),
+      };
+    }
+
+    const outcome = await processLearningDay(
+      client, runId, targetDate, limit, minSampleCount, useDailyCapacity,
+    );
+    await client.query("COMMIT");
+    return outcome;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function processLearningDay(
+  client: PoolClient, runId: string, targetDate: string, limit: number,
+  minSampleCount: number, useDailyCapacity: boolean,
+) {
+  const cronStartedAt = Date.now();
+  const snapshotResult = await client.query(
+    "SELECT COUNT(*)::int AS count FROM daily_stock_results WHERE date = $1",
+    [targetDate],
+  );
+  const snapshotCount = Number(snapshotResult.rows[0]?.count ?? 0);
+  const skip = async (
+    reason: "DAILY_SNAPSHOT_NOT_READY" | "DAILY_LEARNING_ALREADY_COMPLETED" | "NO_ELIGIBLE_PATTERN_EVIDENCE",
+  ) => {
+    const savedLog = await createCronLearningLog({
+      status: "SKIPPED",
+      debugVersion: DEBUG_VERSION,
+      mode: "execute",
+      judgeLimit: limit,
+      minSampleCount,
+      processedCount: 0,
+      updatedCount: 0,
+      winCount: 0,
+      loseCount: 0,
+      holdCount: 0,
+      unknownCount: 0,
+      errorCount: 0,
+      weightRuleUpsertedCount: 0,
+      errorMessage: null,
+      rawReport: { reason, targetDate, snapshotCount },
+    }, client);
+    logCronStage(runId, "cron skipped", {
+      durationMs: Date.now() - cronStartedAt,
+      errorMessage: reason,
+    });
+    return {
+      skipped: true as const,
+      response: NextResponse.json({
+        success: true, skipped: true, reason, targetDate, snapshotCount, savedLog,
+      }),
+    };
+  };
+  if (snapshotCount === 0) return skip("DAILY_SNAPSHOT_NOT_READY");
+
+  const completedTodayResult = await client.query(
+    `SELECT EXISTS (
+       SELECT 1 FROM cron_learning_logs
+       WHERE status = 'SUCCESS'
+         AND (created_at AT TIME ZONE 'Asia/Tokyo')::date = $1::date
+     ) AS completed`,
+    [targetDate],
+  );
+  if (completedTodayResult.rows[0]?.completed === true) {
+    return skip("DAILY_LEARNING_ALREADY_COMPLETED");
+  }
+
+  const dailyLearningStartedAt = Date.now();
+  logCronStage(runId, "daily learning started");
+  const report = await runAutoLearning({
+    mode: "execute",
+    judgeLimit: limit,
+    minSampleCount,
+  }, { client, useDailyCapacity });
+  if (report.summary.updatedCount === 0) return skip("NO_ELIGIBLE_PATTERN_EVIDENCE");
+  logCronStage(runId, "daily learning completed", {
+    durationMs: Date.now() - dailyLearningStartedAt,
+  });
+
+  const cronLearningLogStartedAt = Date.now();
+  const savedLog = await createCronLearningLog({
+    status: "SUCCESS",
+    debugVersion: DEBUG_VERSION,
+    mode: "execute",
+    judgeLimit: report.judgeLimit,
+    minSampleCount: report.minSampleCount,
+    processedCount: report.summary.processedCount,
+    updatedCount: report.summary.updatedCount,
+    winCount: report.summary.winCount,
+    loseCount: report.summary.loseCount,
+    holdCount: report.summary.holdCount,
+    unknownCount: report.summary.unknownCount,
+    errorCount: report.summary.errorCount,
+    weightRuleUpsertedCount: report.summary.weightRuleUpsertedCount,
+    rawReport: report,
+  }, client);
+  if (!savedLog) throw new Error("Daily learning success log was not saved");
+  logCronStage(runId, "cron learning log saved", {
+    durationMs: Date.now() - cronLearningLogStartedAt,
+  });
+
+  return { skipped: false as const, report, savedLog };
+}
+
 export async function runDailyLearningCron(request: NextRequest) {
   const runId = randomUUID();
   const cronStartedAt = Date.now();
   let evolutionLogId: number | null = null;
   let summaryId: number | null = null;
-  const limit = toSafeNumber(request.nextUrl.searchParams.get("limit"), 300);
+  const bearer = isCronAuthorized(request);
+  const rawLimit = request.nextUrl.searchParams.get("limit");
+  const useDailyCapacity = bearer && rawLimit === null;
+  const requested = toSafeNumber(rawLimit, PATTERN_JUDGE_BATCH_SIZE);
+  const limit = useDailyCapacity
+    ? DAILY_PATTERN_CAPACITY
+    : Math.min(PATTERN_JUDGE_BATCH_SIZE, Math.max(1, Math.floor(requested)));
   const minSampleCount = toSafeNumber(
     request.nextUrl.searchParams.get("minSampleCount"),
     3
   );
 
   try {
-    if (!isAuthorized(request)) {
+    // Legacy secret-based manual calls retain the normal batch limit.
+    // A User-Agent header alone is not a credential.
+    const secret = process.env.CRON_SECRET;
+    if (!bearer && (!secret || request.nextUrl.searchParams.get("secret") !== secret)) {
       return NextResponse.json(
         {
           success: false,
@@ -105,114 +221,9 @@ export async function runDailyLearningCron(request: NextRequest) {
     logCronStage(runId, "cron started");
 
     const targetDate = getJstDateString();
-    const snapshotResult = await pool.query(
-      "SELECT COUNT(*)::int AS count FROM daily_stock_results WHERE date = $1",
-      [targetDate],
-    );
-    const snapshotCount = Number(snapshotResult.rows[0]?.count ?? 0);
-    if (snapshotCount === 0) {
-      const savedLog = await createCronLearningLog({
-        status: "SKIPPED",
-        debugVersion: DEBUG_VERSION,
-        mode: "execute",
-        judgeLimit: Number.isFinite(limit) ? limit : 300,
-        minSampleCount: Number.isFinite(minSampleCount) ? minSampleCount : 3,
-        processedCount: 0,
-        updatedCount: 0,
-        winCount: 0,
-        loseCount: 0,
-        holdCount: 0,
-        unknownCount: 0,
-        errorCount: 0,
-        weightRuleUpsertedCount: 0,
-        errorMessage: null,
-        rawReport: { reason: "DAILY_SNAPSHOT_NOT_READY", targetDate, snapshotCount },
-      });
-      logCronStage(runId, "cron skipped", {
-        durationMs: Date.now() - cronStartedAt,
-        errorMessage: "DAILY_SNAPSHOT_NOT_READY",
-      });
-      return NextResponse.json({
-        success: true,
-        skipped: true,
-        reason: "DAILY_SNAPSHOT_NOT_READY",
-        targetDate,
-        snapshotCount,
-        savedLog,
-      });
-    }
-
-    const completedTodayResult = await pool.query(
-      `SELECT EXISTS (
-         SELECT 1 FROM cron_learning_logs
-         WHERE status = 'SUCCESS'
-           AND (created_at AT TIME ZONE 'Asia/Tokyo')::date = $1::date
-       ) AS completed`,
-      [targetDate],
-    );
-    if (completedTodayResult.rows[0]?.completed === true) {
-      const savedLog = await createCronLearningLog({
-        status: "SKIPPED",
-        debugVersion: DEBUG_VERSION,
-        mode: "execute",
-        judgeLimit: Number.isFinite(limit) ? limit : 300,
-        minSampleCount: Number.isFinite(minSampleCount) ? minSampleCount : 3,
-        processedCount: 0,
-        updatedCount: 0,
-        winCount: 0,
-        loseCount: 0,
-        holdCount: 0,
-        unknownCount: 0,
-        errorCount: 0,
-        weightRuleUpsertedCount: 0,
-        errorMessage: null,
-        rawReport: { reason: "DAILY_LEARNING_ALREADY_COMPLETED", targetDate },
-      });
-      logCronStage(runId, "cron skipped", {
-        durationMs: Date.now() - cronStartedAt,
-        errorMessage: "DAILY_LEARNING_ALREADY_COMPLETED",
-      });
-      return NextResponse.json({
-        success: true,
-        skipped: true,
-        reason: "DAILY_LEARNING_ALREADY_COMPLETED",
-        targetDate,
-        snapshotCount,
-        savedLog,
-      });
-    }
-
-    const dailyLearningStartedAt = Date.now();
-    logCronStage(runId, "daily learning started");
-    const report = await runAutoLearning({
-      mode: "execute",
-      judgeLimit: Number.isFinite(limit) ? limit : 300,
-      minSampleCount: Number.isFinite(minSampleCount) ? minSampleCount : 3,
-    });
-    logCronStage(runId, "daily learning completed", {
-      durationMs: Date.now() - dailyLearningStartedAt,
-    });
-
-    const cronLearningLogStartedAt = Date.now();
-    const savedLog = await createCronLearningLog({
-      status: "SUCCESS",
-      debugVersion: DEBUG_VERSION,
-      mode: "execute",
-      judgeLimit: report.judgeLimit,
-      minSampleCount: report.minSampleCount,
-      processedCount: report.summary.processedCount,
-      updatedCount: report.summary.updatedCount,
-      winCount: report.summary.winCount,
-      loseCount: report.summary.loseCount,
-      holdCount: report.summary.holdCount,
-      unknownCount: report.summary.unknownCount,
-      errorCount: report.summary.errorCount,
-      weightRuleUpsertedCount: report.summary.weightRuleUpsertedCount,
-      rawReport: report,
-    });
-    logCronStage(runId, "cron learning log saved", {
-      durationMs: Date.now() - cronLearningLogStartedAt,
-    });
+    const outcome = await runLearningDay(runId, targetDate, limit, minSampleCount, useDailyCapacity);
+    if (outcome.skipped) return outcome.response;
+    const { report, savedLog } = outcome;
 
     const evolutionLoggerStartedAt = Date.now();
     logCronStage(runId, "evolution logger started");
@@ -286,7 +297,7 @@ export async function runDailyLearningCron(request: NextRequest) {
         status: "ERROR",
         debugVersion: DEBUG_VERSION,
         mode: "execute",
-        judgeLimit: Number.isFinite(limit) ? limit : 300,
+        judgeLimit: limit,
         minSampleCount: Number.isFinite(minSampleCount) ? minSampleCount : 3,
         processedCount: 0,
         updatedCount: 0,

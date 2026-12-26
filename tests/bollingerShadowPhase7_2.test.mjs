@@ -44,7 +44,7 @@ test("PREVIEW summary proves safe metadata, release, unchanged tables, and runti
     existing: 0, failed: 0, fetchFailures: 0, http429: 0, timeout: 0,
     freshnessMismatch: 0, canonicalMismatch: 0, runner: { candidateEvents: 2 } } } };
   const summary = await runBollingerShadowDevAdapter({ operation: "OBSERVATION", mode: "PREVIEW",
-    environment }, { technical, stocksModule, database: auditDatabase() });
+    environment, now: new Date("2026-08-28T15:40:00+09:00") }, { technical, stocksModule, database: auditDatabase() });
   assert.equal(summary.devConfirmed, true);
   assert.equal(summary.expectedDevProjectRefMatched, true);
   assert.equal(summary.shadowOnly, true);
@@ -61,7 +61,7 @@ test("PREVIEW summary proves safe metadata, release, unchanged tables, and runti
   assert.equal(summary.targetTradeDate, "2026-08-28");
   assert.match(summary.runNowJst, /\+09:00$/);
   assert.match(summary.marketCalendarVersion, /^JPX_MARKET_HOLIDAYS_/);
-  assert.equal(typeof summary.targetTradeDateReason, "string");
+  assert.equal(summary.targetTradeDateReason, "CURRENT_TSE_TRADING_DAY_AFTER_SAFE_BOUNDARY");
   assert.ok(Number.isInteger(summary.runtimeMilliseconds) && summary.runtimeMilliseconds >= 0);
   assert.doesNotMatch(JSON.stringify(summary), /postgres(?:ql)?:\/\/|redacted@|pooler\.invalid/i);
 });
@@ -71,7 +71,7 @@ test("PREVIEW detects a table delta and a remaining operation lock", async () =>
     status: "COMPLETED", devConfirmed: true, shadowOnly: true, requested: 1, processed: 1,
     created: 0, runner: { candidateResults: 1 } } } };
   const summary = await runBollingerShadowDevAdapter({ operation: "RESULTS", mode: "PREVIEW",
-    environment }, { technical, stocksModule, database: auditDatabase({ changed: true, lockPresent: true }) });
+    environment, now: new Date("2026-08-28T15:40:00+09:00") }, { technical, stocksModule, database: auditDatabase({ changed: true, lockPresent: true }) });
   assert.equal(summary.technicalBbTablesUnchanged, false);
   assert.equal(summary.lockPresentAfterRun, true);
   assert.equal(summary.lockReleased, false);
@@ -83,4 +83,26 @@ test("adapter audit stays read-only and detached from production consumers", () 
   assert.doesNotMatch(adapter, /DELETE FROM technical_bb|INSERT INTO technical_bb|UPDATE technical_bb/i);
   for (const forbidden of ["production AI", "AI POWER", "ranking", "notification", "BUY/SELL/WAIT"])
     assert.doesNotMatch(adapter, new RegExp(forbidden, "i"));
+});
+
+test("PREVIEW sends the same session to the runner and report across the JST cutoff and weekend", async () => {
+  for (const [instant, day, reason] of [
+    ["2026-08-28T15:39:59+09:00", "2026-08-27", "PREVIOUS_TSE_TRADING_DAY_BEFORE_SAFE_BOUNDARY"],
+    ["2026-08-28T15:40:00+09:00", "2026-08-28", "CURRENT_TSE_TRADING_DAY_AFTER_SAFE_BOUNDARY"],
+    ["2026-12-26T06:00:00+09:00", "2026-12-25", "PREVIOUS_TSE_TRADING_DAY_MARKET_CLOSED"],
+  ]) {
+    const calls = [];
+    const technical = { async runBollingerShadowObservation(opts) {
+      calls.push([opts.mode, opts.targetTradeDate]);
+      return { status: "COMPLETED", created: 0 };
+    } };
+    const summary = await runBollingerShadowDevAdapter({
+      operation: "OBSERVATION", mode: "PREVIEW", environment, now: new Date(instant),
+    }, { technical, stocksModule, database: auditDatabase() });
+    assert.deepEqual(calls, [["PREVIEW", day]]);
+    assert.equal(summary.status, "COMPLETED");
+    assert.equal(summary.targetTradeDate, day);
+    assert.equal(summary.targetTradeDateReason, reason);
+    assert.equal(summary.runNowJst, instant);
+  }
 });

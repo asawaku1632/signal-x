@@ -32,8 +32,11 @@ function runId(log: MonitorLog | null) {
   return detailString(log, "runId");
 }
 
-function isAlreadyRunningSkip(log: MonitorLog) {
-  return log.status === "SKIPPED" && detailString(log, "reason") === "ALREADY_RUNNING";
+function isDuplicateRun(log: MonitorLog) {
+  if (log.status === "COMPLETED" && log.details?.alreadySaved === true) return true;
+  const reason = detailString(log, "reason");
+  return log.status === "SKIPPED" &&
+    (reason === "ALREADY_RUNNING" || reason === "SNAPSHOT_ALREADY_SAVED");
 }
 
 export function classifyLearningSave(input: {
@@ -42,7 +45,7 @@ export function classifyLearningSave(input: {
   nowMs: number;
 }) {
   const skippedRunIds = new Set(
-    input.logs.filter(isAlreadyRunningSkip).map((log) => runId(log)).filter(Boolean),
+    input.logs.filter(isDuplicateRun).map((log) => runId(log)).filter(Boolean),
   );
   const executionStart = input.logs.find(
     (log) => log.status === "STARTED" && Boolean(runId(log)) && !skippedRunIds.has(runId(log)),
@@ -57,7 +60,10 @@ export function classifyLearningSave(input: {
     : [];
   const latest = latestRunLogs[0] ?? received ?? input.logs[0] ?? null;
   const completed = latestRunLogs.find((log) => log.status === "COMPLETED") ?? null;
-  const snapshotSaved = latestRunLogs.some((log) => log.status === "SAVE_SUCCESS");
+  // Older logs can report a generic save without identifying the stage.
+  const snapshotSaved = latestRunLogs.some((log) =>
+    log.status === "SAVE_SUCCESS" && detailString(log, "stage") === "SNAPSHOT_SAVED",
+  );
   const error = latestRunLogs.find((log) => log.status === "ERROR") ?? null;
   const latestRunTerminal = latestRunLogs.some((log) =>
     ["COMPLETED", "ERROR", "SKIPPED"].includes(log.status),
@@ -75,6 +81,10 @@ export function classifyLearningSave(input: {
     classification = "SCAN_FAILED";
   } else if (error && stage === "daily-stock-save") {
     classification = "DB_SAVE_FAILED";
+  } else if (input.savedCount > 0 && completed &&
+      (completed.details?.relatedCommitted === false ||
+       (completed.details?.savedCount !== undefined && completed.details.savedCount !== input.savedCount))) {
+    classification = "POST_SAVE_FAILED";
   } else if (input.savedCount > 0 && completed) {
     classification =
       delaySeconds >= SAVE_DELAY_THRESHOLD_SECONDS ? "SCHEDULER_DELAY" : "NORMAL";
@@ -103,5 +113,43 @@ export function classifyLearningSave(input: {
     stage,
     delaySeconds,
     latestAgeSeconds,
+  };
+}
+
+// A captured journal is only a candidate. The transaction rechecks the
+// original digest and all daily rows before committing any dependent writes.
+export function describeRecovery(
+  logs: MonitorLog[], savedCount: number, monitor: ReturnType<typeof classifyLearningSave>,
+) {
+  const receipts = logs.filter(log =>
+    log.status === "SAVE_SUCCESS" && detailString(log, "stage") === "SNAPSHOT_SAVED");
+  const original = receipts.length === 1 ? receipts[0] : null;
+  const journal = original?.details?.recovery as Record<string, unknown> | undefined;
+  const captured = (journal?.state === "CAPTURED" || journal?.state === "QUARANTINED") &&
+    typeof journal.hash === "string" &&
+    /^[a-f0-9]{64}$/.test(journal.hash) && Boolean(runId(original)) &&
+    original?.details?.conflictCount === 0 && original.details.fetchedCount === savedCount &&
+    original.details.savedCount === savedCount;
+  const completed = monitor.completed?.details;
+  const attempted = logs.some(log => log.status === "STARTED" && log.details?.automaticRecovery === true);
+  const partial = logs.find(log => log.status === "ERROR" &&
+    log.details?.failureReason === "PARTIAL_CHANGE_QUARANTINE" && log.details?.relatedCommitted === true);
+  const complete = completed?.stage === "COMPLETED" && completed.relatedCommitted === true &&
+    completed.savedCount === savedCount && !monitor.error;
+  const blocked = logs.some(log => log.status === "COMPLETED" || log.details?.relatedCommitted === true);
+  function state() {
+    if (!savedCount) return "NO_DAILY" as const;
+    if (partial) return "PARTIAL" as const;
+    if (complete) return completed?.recoveredFromOriginal === true ? "RESTORED" as const : "COMPLETE" as const;
+    if (monitor.classification === "RUNNING") return "RUNNING" as const;
+    if (attempted) return "RETRY_UNCONFIRMED" as const;
+    if (captured && journal?.state === "CAPTURED" && !blocked && monitor.classification === "POST_SAVE_FAILED") {
+      return "CHECK_ORIGINAL" as const;
+    }
+    return "UNVERIFIED" as const;
+  }
+  return {
+    state: state(), originalRunId: runId(original), captured: Boolean(captured), attempted,
+    excluded: partial ? Math.max(0, savedCount - detailNumber(partial, "processedCount")) : 0,
   };
 }

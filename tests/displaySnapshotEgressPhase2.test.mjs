@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { compileFunction } from "node:vm";
+import ts from "typescript";
+import { shouldReplaceSnapshot } from "../app/lib/learning/snapshotCoverage.ts";
 
 const read = (file) => readFileSync(file, "utf8");
 
@@ -80,17 +83,90 @@ test("individual stock lookup preserves the first exact code match", () => {
   assert.deepEqual(after, before);
 });
 
-test("route reuses stale blocking refresh output and preserves failure fallback", () => {
-  const route = read("app/api/scan/route.ts");
-  const snapshot = read("app/lib/scanSnapshot.ts");
-  assert.match(route, /const refreshed = await refreshScanSnapshot/);
-  assert.match(route, /snapshot = refreshed \?\? await getLatestScanSnapshot\(\)/);
-  assert.match(route, /refreshScanSnapshot\(refreshLimit, snapshot\)/);
-  assert.match(snapshot, /existingSnapshot !== undefined/);
-  assert.match(snapshot, /return saveDisplaySnapshot\(key, payload, result\.limit\)/);
-  assert.match(route, /if \(!snapshot\)/);
-  assert.match(route, /status: "loading"/);
-  assert.match(route, /insufficient_snapshot_coverage/);
+test("route reuses blocking refresh output even if audit fails, and rereads only on a missed lock", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-25T09:17:00+09:00") });
+  const stale = { updatedAt: "2026-12-24T00:00:00Z", itemCount: 1200, payload };
+  const events = [];
+  let locked = false;
+  let fallback = null;
+  let deferred;
+  const modules = {
+    "next/server": { NextResponse: Response, after: (refresh) => { deferred = refresh; } },
+    "@/app/lib/marketScanGuard": { marketScanGuard: () => ({ refreshAllowed: true }), quoteDateJst: () => null },
+    "@/app/lib/learning/snapshotCoverage": { shouldReplaceSnapshot },
+    "@/app/lib/preferStockSnapshot.mjs": {},
+    "@/app/lib/learning/notificationEngine": { buildScanResponsePayload: ({ stocks }) => ({ stocks }) },
+    "@/app/lib/learning/scanEngine": {
+      clampLimit: Number, getFallbackTotalStockList: () => 1200,
+      runScan: async (limit) => ({ limit, stocks: [{ code: "1234", score: 90 }] }),
+    },
+    "@/app/lib/displaySnapshot": {
+      getDisplaySnapshot: () => {
+        events.push("read");
+        return events.length === 1 ? stale : fallback;
+      },
+      getDisplaySnapshotStockSlice: (_, limit) => {
+        events.push(["slice", limit]);
+        return { ...stale, payload: { stocks: stocks.slice(0, limit) } };
+      },
+      runSnapshotRefresh: (_, refresh) => locked ? null : refresh(),
+      saveDisplaySnapshot: async (key, data, itemCount) => {
+        events.push(["save", key, itemCount]);
+        return { payload: { ...data, receipt: "saved" }, updatedAt: new Date().toISOString(), itemCount };
+      },
+    },
+    "@/app/lib/postgres": { query: async () => {
+      events.push("audit");
+      throw new Error("audit unavailable");
+    } },
+  };
+  // Execute the production route and refresh function without database or quote requests.
+  function load(file) {
+    const { outputText } = ts.transpileModule(read(file), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    });
+    const exports = {};
+    compileFunction(outputText, ["require", "exports"], { filename: file })((name) => {
+      assert.ok(Object.hasOwn(modules, name), name);
+      return modules[name];
+    }, exports);
+    return exports;
+  }
+  modules["@/app/lib/scanSnapshot"] = load("app/lib/scanSnapshot.ts");
+  const { GET } = load("app/api/scan/route.ts");
+  const request = () => GET(new Request("https://example.test/api/scan?limit=1000"));
+  t.mock.method(console, "error", () => {});
+  const response = await request();
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.receipt, "saved");
+  assert.equal(data.status, "fresh");
+  assert.deepEqual(data.stocks, [{ code: "1234", score: 90 }]);
+  assert.deepEqual(events, ["read", ["save", "scan:latest", 1200], "audit"]);
+
+  // A non-blocking consumer must neither force a full read nor return the new scan yet.
+  events.length = 0;
+  const partial = await GET(new Request("https://example.test/api/scan?limit=1000&top=3"));
+  const projected = await partial.json();
+  assert.equal(projected.status, "stale");
+  assert.deepEqual(projected.stocks, stocks.slice(0, 3));
+  assert.deepEqual(events, [["slice", 3]]);
+  await deferred();
+  assert.deepEqual(events, [["slice", 3], ["save", "scan:latest", 1200], "audit"]);
+
+  locked = true;
+  for (const [next, status, label] of [
+    [null, 202, "loading"],
+    [{ ...stale, itemCount: 20 }, 503, "insufficient_snapshot_coverage"],
+    [stale, 200, "stale"],
+  ]) {
+    fallback = next;
+    events.length = 0;
+    const res = await request();
+    assert.equal(res.status, status);
+    assert.equal((await res.json()).status, label);
+    assert.deepEqual(events, ["read", "read"]);
+  }
 });
 
 test("partial reads preserve JSON order and full consumers remain full reads", () => {

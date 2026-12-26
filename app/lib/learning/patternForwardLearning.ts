@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import pool from "@/app/lib/postgres";
 
 export type PatternForwardDirection = "BUY" | "SELL" | "NEUTRAL";
@@ -47,24 +48,26 @@ function assertTradeDate(tradeDate: string) {
   }
 }
 
-export async function savePatternForwardObservations(
+export async function insertPatternForwardObservations(
+  client: PoolClient,
   tradeDate: string,
   stocks: PatternForwardStockInput[],
 ): Promise<{ patternForwardSaved: number; patternForwardDetectedStocks: number }> {
   assertTradeDate(tradeDate);
 
   const rows = stocks.flatMap((stock) => {
-    const price = Number(stock.price ?? 0);
-    if (!stock.code || !Number.isFinite(price) || price <= 0) return [];
-
-    return (stock.patternObservations ?? [])
-      .filter(
-        (pattern) =>
-          pattern?.id &&
-          pattern?.name &&
-          ["BUY", "SELL", "NEUTRAL"].includes(pattern.direction),
-      )
-      .map((pattern) => ({
+    const patterns = stock.patternObservations ?? [];
+    const price = stock.price;
+    if (!Array.isArray(patterns)) throw new Error("Invalid forward observation list");
+    if (patterns.length === 0) return [];
+    if (!stock.code || typeof price !== "number" || !Number.isFinite(price) || price <= 0) {
+      throw new Error("Invalid forward observation source");
+    }
+    return patterns.map((pattern) => {
+      if (!pattern?.id || !pattern.name || !["BUY", "SELL", "NEUTRAL"].includes(pattern.direction)) {
+        throw new Error("Invalid forward observation");
+      }
+      return {
         tradeDate,
         code: stock.code,
         patternId: pattern.id,
@@ -73,56 +76,52 @@ export async function savePatternForwardObservations(
         entryPrice: price,
         confidence: Number.isFinite(pattern.confidence) ? pattern.confidence : null,
         patternScore: Number.isFinite(pattern.score) ? pattern.score : null,
-      }));
+      };
+    });
   });
 
-  if (rows.length === 0) {
-    return { patternForwardSaved: 0, patternForwardDetectedStocks: 0 };
+  // Eight parameters per observation. Bound the query size even on days
+  // with many matches. A conflict must abort the whole learning transaction.
+  const batchSize = 2000;
+  for (let start = 0; start < rows.length; start += batchSize) {
+    const batch = rows.slice(start, start + batchSize);
+    const values: unknown[] = [];
+    const placeholders = batch.map((row, index) => {
+      const base = index * 8;
+      values.push(
+        row.tradeDate,
+        row.code,
+        row.patternId,
+        row.patternName,
+        row.direction,
+        row.entryPrice,
+        row.confidence,
+        row.patternScore,
+      );
+      return `(${Array.from({ length: 8 }, (_, offset) => `$${base + offset + 1}`).join(", ")})`;
+    });
+
+    const result = await client.query(
+      `
+      INSERT INTO pattern_forward_observations (
+        trade_date,
+        code,
+        pattern_id,
+        pattern_name,
+        direction,
+        entry_price,
+        confidence,
+        pattern_score
+      )
+      VALUES ${placeholders.join(", ")}
+      `,
+      values,
+    );
+    if (result.rowCount !== batch.length) throw new Error("Incomplete forward observation insert");
   }
 
-  const values: unknown[] = [];
-  const placeholders = rows.map((row, index) => {
-    const base = index * 8;
-    values.push(
-      row.tradeDate,
-      row.code,
-      row.patternId,
-      row.patternName,
-      row.direction,
-      row.entryPrice,
-      row.confidence,
-      row.patternScore,
-    );
-    return `(${Array.from({ length: 8 }, (_, offset) => `$${base + offset + 1}`).join(", ")})`;
-  });
-
-  const result = await pool.query(
-    `
-    INSERT INTO pattern_forward_observations (
-      trade_date,
-      code,
-      pattern_id,
-      pattern_name,
-      direction,
-      entry_price,
-      confidence,
-      pattern_score
-    )
-    VALUES ${placeholders.join(", ")}
-    ON CONFLICT (trade_date, code, pattern_id) DO UPDATE SET
-      pattern_name = EXCLUDED.pattern_name,
-      direction = EXCLUDED.direction,
-      entry_price = EXCLUDED.entry_price,
-      confidence = EXCLUDED.confidence,
-      pattern_score = EXCLUDED.pattern_score,
-      updated_at = NOW()
-    RETURNING code
-    `,
-    values,
-  );
-
   return {
-    patternForwardSaved: result.rowCount ?? 0,
+    patternForwardSaved: rows.length,
     patternForwardDetectedStocks: new Set(rows.map((row) => row.code)).size,
   };
 }

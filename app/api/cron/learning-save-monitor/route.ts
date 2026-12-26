@@ -3,11 +3,12 @@ import { NextResponse } from "next/server";
 import { saveCronRunLog } from "@/app/lib/cronRunLog";
 import { sendLine } from "@/app/lib/line/sendLine";
 import { getLearningSaveStatus } from "@/app/lib/learning/learningSaveStatus";
+import { monitorRecovery } from "@/app/lib/learning/monitoredRecovery";
 import pool from "@/app/lib/postgres";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-export const maxDuration = 30;
+export const maxDuration = 120;
 
 const ROUTE = "/api/cron/learning-save-monitor";
 
@@ -58,7 +59,10 @@ export async function GET(request: Request) {
   }
 
   try {
-    const status = await getLearningSaveStatus();
+    const before = await getLearningSaveStatus();
+    // Recover before suppressing duplicate alerts. A successful failure
+    // notification is not evidence that the five related writes committed.
+    const status = await monitorRecovery(before);
     if (!status.isBusinessDay || status.health === "ok" || status.health === "running") {
       await saveCronRunLog({
         route: ROUTE,
@@ -74,6 +78,7 @@ export async function GET(request: Request) {
           health: status.health,
           classification: status.classification,
           stage: status.stage,
+          recoveryState: status.recovery.state,
         },
       });
       return NextResponse.json({ success: true, notified: false, status });

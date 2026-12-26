@@ -1,3 +1,4 @@
+import type { DailyLearningTransaction } from "@/app/lib/learning/patternJudgeEngine";
 import { runDailyLearning } from "@/app/lib/learning/learningScheduler";
 
 export type AutoLearningMode = "preview" | "execute";
@@ -47,7 +48,7 @@ export async function runAutoLearning(options?: {
   mode?: string | null;
   judgeLimit?: number;
   minSampleCount?: number;
-}): Promise<AutoLearningReport> {
+}, transaction?: DailyLearningTransaction): Promise<AutoLearningReport> {
   const mode = normalizeMode(options?.mode);
   const judgeLimit = safeLimit(options?.judgeLimit, 100);
   const minSampleCount = safeMinSampleCount(options?.minSampleCount);
@@ -56,7 +57,7 @@ export async function runAutoLearning(options?: {
     mode,
     judgeLimit,
     minSampleCount,
-  });
+  }, transaction);
 
   const patternJudge = dailyLearning.patternJudge;
   const patternWeightTraining = dailyLearning.patternWeightTraining;
@@ -68,7 +69,7 @@ export async function runAutoLearning(options?: {
     debugVersion: DEBUG_VERSION,
     checkedAt: new Date().toISOString(),
     mode,
-    judgeLimit,
+    judgeLimit: patternJudge.limit,
     minSampleCount,
     dailyLearning,
     summary: {

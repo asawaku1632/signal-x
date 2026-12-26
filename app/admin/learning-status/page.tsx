@@ -11,6 +11,17 @@ type SaveLog = {
   createdAt: string | null;
 };
 
+const recoveryLabels = {
+  NO_DAILY: "日次データは未保存です",
+  RUNNING: "関連学習の保存処理を実行中です",
+  COMPLETE: "関連学習まで保存しました",
+  RESTORED: "保存時の入力から関連学習を復旧しました。日次の追加はありません",
+  PARTIAL: "関連学習は一部だけ保存しました。自動で上書きしません",
+  CHECK_ORIGINAL: "復旧用の記録があります。定時の再試行では元の入力を照合します",
+  RETRY_UNCONFIRMED: "自動再試行の完了を確認できません。保存内容の確認が必要です",
+  UNVERIFIED: "関連学習の完了を確認できません。別の時刻の株価で補いません",
+};
+
 type LearningStatus = {
   success: true;
   checkedAt: string;
@@ -24,7 +35,8 @@ type LearningStatus = {
   unknownCount: number;
   latestCron: SaveLog | null;
   lastError: SaveLog | null;
-  health: "ok" | "error";
+  health: "ok" | "error" | "running";
+  recovery: { state: keyof typeof recoveryLabels; captured: boolean; attempted: boolean };
   alerts: string[];
 };
 
@@ -146,7 +158,7 @@ export default function LearningStatusPage() {
                 {running
                   ? "保存API実行中..."
                   : data.savedToday
-                    ? "本日保存済み"
+                    ? "日次データ保存済み"
                     : "保存API実行"}
               </button>
             )}
@@ -235,8 +247,20 @@ export default function LearningStatusPage() {
               }`}
             >
               <p className="text-lg font-black">
-                {data.health === "error" ? "⚠ 保存異常を検出" : "✓ 保存状態は正常です"}
+                {!data.isBusinessDay ? "本日は休場日です"
+                  : data.health === "running" ? "保存処理を実行中です"
+                  : data.health === "error" ? "⚠ 保存状況の確認が必要です"
+                  : data.recovery?.state === "RESTORED" ? "✓ 関連学習を復旧しました"
+                  : data.recovery?.state === "COMPLETE" ? "✓ 保存が完了しました"
+                  : "保存状況を確認してください"}
               </p>
+              {data.recovery && data.isBusinessDay && (
+                <div className="mt-3 space-y-2 text-sm">
+                  <p>{recoveryLabels[data.recovery.state]}</p>
+                  {data.savedToday && <p>当日の復旧用入力の保存記録　{data.recovery.captured ? "あり" : "未確認"}</p>}
+                  {data.recovery.attempted && <p>定時の再試行を実施済み</p>}
+                </div>
+              )}
               {data.alerts.length > 0 && (
                 <ul className="mt-3 space-y-1 text-sm font-bold text-red-700 dark:text-red-200">
                   {data.alerts.map((alert) => (

@@ -1,4 +1,8 @@
-import { runPatternJudge } from "@/app/lib/learning/patternJudgeEngine";
+import {
+  runPatternJudge,
+  runScheduledPatternJudge,
+  type DailyLearningTransaction,
+} from "@/app/lib/learning/patternJudgeEngine";
 import { trainPatternWeightRules } from "@/app/lib/learning/weightRuleTrainer";
 
 export type DailyLearningMode = "preview" | "execute";
@@ -37,27 +41,26 @@ export async function runDailyLearning(options?: {
   mode?: string | null;
   judgeLimit?: number;
   minSampleCount?: number;
-}): Promise<DailyLearningReport> {
+}, transaction?: DailyLearningTransaction): Promise<DailyLearningReport> {
   const mode = normalizeMode(options?.mode);
   const judgeLimit = safeLimit(options?.judgeLimit);
   const minSampleCount = safeMinSampleCount(options?.minSampleCount);
 
-  const patternJudge = await runPatternJudge({
-    mode,
-    limit: judgeLimit,
-  });
+  const patternJudge = transaction && mode === "execute"
+    ? await runScheduledPatternJudge(transaction, judgeLimit)
+    : await runPatternJudge({ mode, limit: judgeLimit });
 
+  // Cron may run before the next-session evidence has been recorded.
+  // Preserve the retry in that case and avoid re-training an unchanged set.
   const patternWeightTraining =
-    mode === "execute"
-      ? await trainPatternWeightRules({
-          minSampleCount,
-        })
+    mode === "execute" && (!transaction || patternJudge.updatedCount > 0)
+      ? await trainPatternWeightRules({ minSampleCount }, transaction?.client)
       : null;
 
   return {
     checkedAt: new Date().toISOString(),
     mode,
-    judgeLimit,
+    judgeLimit: patternJudge.limit,
     minSampleCount,
     patternJudge,
     patternWeightTraining,

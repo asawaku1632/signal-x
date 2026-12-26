@@ -45,10 +45,10 @@ function calcConfidence(sampleCount: number): number {
 
 export async function trainPatternWeightRules(options?: {
   minSampleCount?: number;
-}): Promise<WeightRuleTrainingResult> {
+}, db: Pick<typeof pool, "query"> = pool): Promise<WeightRuleTrainingResult> {
   const minSampleCount = options?.minSampleCount ?? 3;
 
-  const { rows } = await pool.query(
+  const { rows } = await db.query<{ pattern_key: string; win_count: string; lose_count: string }>(
     `
     SELECT
       pattern_key,
@@ -70,7 +70,7 @@ export async function trainPatternWeightRules(options?: {
     [minSampleCount]
   );
 
-  const rules = rows.map((row: any) => {
+  const rules = rows.map((row) => {
     const winCount = toNumber(row.win_count);
     const loseCount = toNumber(row.lose_count);
     const sampleCount = winCount + loseCount;
@@ -89,7 +89,7 @@ export async function trainPatternWeightRules(options?: {
   });
 
   for (const rule of rules) {
-    await pool.query(
+    await db.query(
       `
       INSERT INTO ai_power_weight_rules (
         rule_type,

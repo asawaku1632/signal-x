@@ -1,3 +1,4 @@
+import { alertBarLabel } from "@/app/lib/intradayEvidence";
 import { NextResponse } from "next/server";
 import { requireCronAuth } from "@/app/lib/cronAuth";
 import {
@@ -17,6 +18,8 @@ import { getTseCashSessionStatus } from "@/app/lib/technicalObservation/tseMarke
 import { PRIME_SIGNAL_SCORE } from "@/app/lib/primeSignalState";
 
 type Stock = {
+  dataSource?: string;
+  latestBarTimestamp?: number;
   code: string;
   name?: string;
   price?: number;
@@ -63,11 +66,16 @@ export async function GET(req: Request) {
     const score = Number(stock?.score ?? stock?.aiPower ?? 0);
     const price = Number(stock?.price ?? 0);
 
-    if (!stock || price <= 0) {
+    if (!stock || !Number.isFinite(price) || price <= 0) {
       waiting.push({ code: favorite.code, score, reason: !stock ? "not_found" : "price_missing" });
       continue;
     }
 
+    const quoteTime = alertBarLabel(stock, scanJson);
+    if (!quoteTime || !Number.isFinite(score) || (stock.score ?? stock.aiPower) == null) {
+      waiting.push({ code: favorite.code, reason: "unverified_intraday_input" });
+      continue;
+    }
     const watchState = await getFavoriteAiWatchState(favorite.userEmail, favorite.code);
 
     if (score < FAVORITE_BUY_SCORE) {
@@ -103,7 +111,7 @@ export async function GET(req: Request) {
         if (claimed) {
           const line = await pushLineToUser(
             lineUserId,
-            favoriteBuyMessage(monitor, baseUrl),
+            favoriteBuyMessage(monitor, baseUrl, price, quoteTime),
           );
           lineSent = line.ok;
           if (line.ok) {
@@ -117,7 +125,7 @@ export async function GET(req: Request) {
         ? { ok: false, sent: 0, failed: 0, reason: "PRIME_SIGNAL_PRIORITY" as const }
         : await pushWebToUser(monitor.userEmail, {
             title: "🔵 SIGNALX 買い条件成立",
-            body: `${monitor.code} ${monitor.name}｜AI ${monitor.aiPower}｜基準 ${Math.round(monitor.entryPrice).toLocaleString()}円｜利確 ${Math.round(monitor.takeProfit).toLocaleString()}円｜損切 ${Math.round(monitor.stopLoss).toLocaleString()}円`,
+            body: `${monitor.code} ${monitor.name}｜${quoteTime}の足（遅延あり）｜AI ${monitor.aiPower}｜基準 ${Math.round(monitor.entryPrice).toLocaleString()}円｜利確 ${Math.round(monitor.takeProfit).toLocaleString()}円｜損切 ${Math.round(monitor.stopLoss).toLocaleString()}円`,
             url: `/analysis/${monitor.code}`,
             tag: `signalx-buy-${monitor.id}`,
           }, "buy");

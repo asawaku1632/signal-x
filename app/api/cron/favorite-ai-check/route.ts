@@ -1,6 +1,8 @@
+import { alertBarLabel, canRetryActivation } from "@/app/lib/intradayEvidence";
 import { NextResponse } from "next/server";
 import { requireCronAuth } from "@/app/lib/cronAuth";
 import {
+  FAVORITE_BUY_SCORE,
   claimFavoriteActivationNotification,
   claimFavoriteResultNotification,
   getActiveFavoriteAiMonitors,
@@ -17,7 +19,14 @@ import { pushWebToUser } from "@/app/lib/push/userPush";
 import { checkUserPriceTargets } from "@/app/lib/push/priceTargetWatcher";
 import { getTseCashSessionStatus } from "@/app/lib/technicalObservation/tseMarketCalendar";
 
-type Stock = { code: string; price?: number };
+type Stock = {
+  dataSource?: string;
+  latestBarTimestamp?: number;
+  code: string;
+  price?: number;
+  score?: number;
+  aiPower?: number;
+};
 const lineDeliveryEnabled = process.env.FAVORITE_LINE_ALERTS_ENABLED === "true";
 
 function resultAlertUrl(monitor: {
@@ -79,20 +88,13 @@ export async function GET(req: Request) {
     const stock = stocks.find((item) => String(item.code) === monitor.code);
     const currentPrice = Number(stock?.price ?? 0);
 
-    if (!monitor.activationNotifiedAt) {
-      const lineUserId = await getLineUserIdByEmail(monitor.userEmail);
-      if (lineDeliveryEnabled && lineUserId) {
-        const claimed = await claimFavoriteActivationNotification(monitor.id);
-        if (claimed) {
-          const line = await pushLineToUser(lineUserId, favoriteBuyMessage(monitor, baseUrl));
-          if (line.ok) await markFavoriteActivationNotified(monitor.id);
-          else await releaseFavoriteActivationNotification(monitor.id);
-        }
-      }
-    }
-
-    if (currentPrice <= 0) {
+    if (!stock || !Number.isFinite(currentPrice) || currentPrice <= 0) {
       active.push({ ...monitor, currentPrice: 0, state: "PRICE_MISSING" });
+      continue;
+    }
+    const quoteTime = alertBarLabel(stock, scanJson);
+    if (!quoteTime) {
+      active.push({ ...monitor, currentPrice: 0, state: "UNVERIFIED_QUOTE" });
       continue;
     }
 
@@ -106,6 +108,23 @@ export async function GET(req: Request) {
       continue;
     }
 
+    // A completed, cancelled or expired activation must never be re-announced.
+    // claimFavoriteActivationNotification rechecks ACTIVE atomically in SQL.
+    const score = Number(stock.score ?? stock.aiPower);
+    if (lineDeliveryEnabled && !monitor.activationNotifiedAt &&
+        Number.isFinite(score) && score >= FAVORITE_BUY_SCORE &&
+        canRetryActivation(monitor.triggeredAt)) {
+      const lineUserId = await getLineUserIdByEmail(monitor.userEmail);
+      if (lineUserId && alertBarLabel(stock, scanJson) &&
+          canRetryActivation(monitor.triggeredAt) &&
+          await claimFavoriteActivationNotification(monitor.id)) {
+        const line = await pushLineToUser(
+          lineUserId, favoriteBuyMessage(monitor, baseUrl, currentPrice, quoteTime, true),
+        );
+        if (line.ok) await markFavoriteActivationNotified(monitor.id);
+        else await releaseFavoriteActivationNotification(monitor.id);
+      }
+    }
     active.push({ ...monitor, currentPrice, state: "ACTIVE" });
   }
 
@@ -160,7 +179,8 @@ export async function GET(req: Request) {
   // Isolated optional feature: price target failures never interrupt LINE or existing alerts.
   let priceTargets: unknown = { skipped: "UNAVAILABLE" };
   try {
-    priceTargets = await checkUserPriceTargets(stocks, {
+    const verified = stocks.filter((stock) => alertBarLabel(stock, scanJson));
+    priceTargets = await checkUserPriceTargets(verified, {
       status: scanJson.status,
       updatedAt: scanJson.updatedAt,
       marketClosed: scanJson.marketClosed,

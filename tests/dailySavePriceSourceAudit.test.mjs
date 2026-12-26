@@ -70,7 +70,7 @@ test("provenance is passive: daily save still inserts unchanged stocks and price
   assert.match(analysis, /latestBarTimestamp: chart\.latestBarTimestamp \?\? null/);
   assert.match(analysis, /dataSource: chart\.dataSource \?\? "intraday"/);
   assert.match(route, /buildDailySavePriceSourceAudit\(/);
-  assert.match(route, /const result = await saveDailyStocks\(targetDate, stocks\);/);
+  assert.match(route, /client => saveDailyStocks\(targetDate, stocks, client\),/);
   assert.match(route, /status: "SCAN_FINISHED"/);
   assert.match(route, /status: "SAVE_SUCCESS"/);
   assert.ok((route.match(/priceSourceAudit,/g) ?? []).length >= 2);

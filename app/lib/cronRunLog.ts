@@ -1,4 +1,5 @@
 import pool from "./postgres";
+import type { PoolClient } from "pg";
 
 export type CronRunStatus =
   | "RECEIVED"
@@ -58,11 +59,13 @@ function ensureCronRunLogsTable(): Promise<void> {
   return tableReadyPromise;
 }
 
-export async function saveCronRunLog(input: SaveCronRunLogInput) {
+// A transaction receipt must succeed on the same connection as the data.
+// Ordinary diagnostics retain the original best-effort behavior.
+export async function saveCronRunLog(input: SaveCronRunLogInput, client?: PoolClient) {
   try {
-    await ensureCronRunLogsTable();
+    if (!client) await ensureCronRunLogsTable();
 
-    const result = await pool.query(
+    const result = await (client ?? pool).query(
       `
         INSERT INTO cron_run_logs (
           route,
@@ -90,8 +93,10 @@ export async function saveCronRunLog(input: SaveCronRunLogInput) {
       ]
     );
 
+    if (client && result.rowCount !== 1) throw new Error("Missing transaction receipt");
     return result.rows[0];
   } catch (error) {
+    if (client) throw error;
     console.error("Failed to save cron run log:", error);
 
     return {
